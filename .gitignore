@@ -1,0 +1,18 @@
+/bin/
+/ocr
+/ocr.exe
+/output/
+/tmp/
+/dataset/
+/datasets/
+/artifacts/
+*.[pP][dD][fF]
+*.[dD][oO][cC]
+*.[dD][oO][cC][xX]
+*.test
+*.prof
+.DS_Store
+
+# Workspace-specific development instructions
+/.agents/
+/AGENTS.md

@@ -1,0 +1,166 @@
+{
+  "01-relatorio-nativo.pdf": {
+    "pages": 2,
+    "expected_text_in_order": [
+      "Extração de PDFs nativos",
+      "1. Objetivo",
+      "Este documento testa a leitura de texto nativo e sua conversão para Markdown.",
+      "trechos em negrito",
+      "palavras em itálico",
+      "2. Etapas de processamento",
+      "Ler os objetos e as fontes do PDF.",
+      "Reconstruir palavras, linhas e parágrafos.",
+      "Gerar Markdown e posições em JSON.",
+      "3. Critérios de aceitação",
+      "Manter as palavras originais.",
+      "Preservar a hierarquia dos títulos.",
+      "Relatar recursos ainda não suportados.",
+      "4. Continuidade entre páginas",
+      "5. Caracteres e conteúdo literal",
+      "Ação, coração, manhã, órgão, educação, informações, avó e útil.",
+      "Texto literal: a_b, x * y e [exemplo]."
+    ],
+    "expected_block_kinds": [
+      "heading",
+      "paragraph",
+      "list"
+    ],
+    "repeated_page_furniture": [
+      "LABORATÓRIO DE EXTRAÇÃO | DOCUMENTO DE EXEMPLO",
+      "Documento sintético para validar o extrator"
+    ],
+    "notes": "Text expectations describe the PDF source, not the implementation output. Whitespace may be normalized."
+  },
+  "02-duas-colunas.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "DOCUMENTO EM DUAS COLUNAS",
+      "Coluna esquerda",
+      "Primeiro bloco: o leitor começa aqui. Este parágrafo ocupa várias linhas, mas pertence somente à coluna esquerda.",
+      "Segundo bloco: a extração não deve intercalar as linhas desta coluna com as linhas que estão à direita.",
+      "Fim da coluna esquerda. Agora pode começar a leitura da outra coluna.",
+      "Coluna direita",
+      "Somente depois da coluna esquerda, este trecho deve aparecer no Markdown. O conteúdo mantém sua sequência lógica.",
+      "A ordem no fluxo interno do PDF não substitui a análise das posições. Esta é uma página sintética de duas colunas.",
+      "Fim da coluna direita. A página foi extraída por completo."
+    ],
+    "notes": "Column reading order, not row-wise mixing, is the expected interpretation."
+  },
+  "03-unicode-embedded.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "Unicode e fontes incorporadas",
+      "Ação, educação, coração e informações.",
+      "Código, manhã, órgão, avó e útil.",
+      "Preço: € 42,50. Símbolos: α β γ Ω.",
+      "Ligadura codificada: ﬁ. Palavra normal: final."
+    ],
+    "notes": "Subset TrueType font with /ToUnicode. U+FB01 is preserved as a Unicode ligature."
+  },
+  "04-form-xobject.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "Recursos e transformações",
+      "Texto dentro de um Form XObject",
+      "Ação e precisão em uma região reutilizável.",
+      "Texto dentro de um Form XObject",
+      "Ação e precisão em uma região reutilizável."
+    ],
+    "expected_occurrences": {
+      "Texto dentro de um Form XObject": 2
+    },
+    "notes": "The same form is drawn twice at distinct page positions; both occurrences matter."
+  },
+  "05-pagina-rotacionada.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "Página com rotação declarada",
+      "A orientação de leitura deve acompanhar a página."
+    ],
+    "notes": "Page /Rotate=90 with compensating content transform and swapped MediaBox; visually upright."
+  },
+  "06-somente-imagem.pdf": {
+    "pages": 1,
+    "expected_native_text": "",
+    "expected_no_text_pages": [
+      1
+    ],
+    "notes": "Image-only fixture. Text pictured inside the image is deliberately not native text."
+  },
+  "07-xref-object-streams.pdf": {
+    "pages": 2,
+    "expected_text_in_order": [
+      "Extração de PDFs nativos",
+      "1. Objetivo",
+      "Este documento testa a leitura de texto nativo e sua conversão para Markdown.",
+      "trechos em negrito",
+      "palavras em itálico",
+      "2. Etapas de processamento",
+      "Ler os objetos e as fontes do PDF.",
+      "Reconstruir palavras, linhas e parágrafos.",
+      "Gerar Markdown e posições em JSON.",
+      "3. Critérios de aceitação",
+      "Manter as palavras originais.",
+      "Preservar a hierarquia dos títulos.",
+      "Relatar recursos ainda não suportados.",
+      "4. Continuidade entre páginas",
+      "5. Caracteres e conteúdo literal",
+      "Ação, coração, manhã, órgão, educação, informações, avó e útil.",
+      "Texto literal: a_b, x * y e [exemplo]."
+    ],
+    "expected_block_kinds": [
+      "heading",
+      "paragraph",
+      "list"
+    ],
+    "repeated_page_furniture": [
+      "LABORATÓRIO DE EXTRAÇÃO | DOCUMENTO DE EXEMPLO",
+      "Documento sintético para validar o extrator"
+    ],
+    "notes": "The report rewritten with /Type /XRef and compressed /Type /ObjStm."
+  },
+  "08-type0-identity-h.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "Fonte composta Identity-H",
+      "Ação, informação, educação e coração. Preço: € 45."
+    ],
+    "notes": "Type0 /Identity-H, CIDFontType2, /ToUnicode, embedded TrueType and object/xref streams."
+  },
+  "09-tabela-simples.pdf": {
+    "pages": 1,
+    "expected_text_in_order": [
+      "Tabela de verificação"
+    ],
+    "expected_table": {
+      "header": [
+        "Etapa",
+        "Estado",
+        "Exemplos"
+      ],
+      "rows": [
+        [
+          "Texto nativo",
+          "Verificado",
+          "8"
+        ],
+        [
+          "Ordem de leitura",
+          "Verificado",
+          "2"
+        ],
+        [
+          "Markdown",
+          "Em revisão",
+          "3"
+        ]
+      ]
+    },
+    "expected_block_kinds": [
+      "heading",
+      "paragraph",
+      "table"
+    ],
+    "notes": "Three aligned columns and three data rows, with no merged cells."
+  }
+}
