@@ -58,6 +58,50 @@ func main() {
 
 `Load` identifies the format from the file contents and takes a bounded snapshot. To read an image, call `img.Open()` and close the returned `io.ReadCloser`. Each call returns an independent reader, including after the source file has been moved. `img.Error` explains an unsupported occurrence. Decoding errors can also surface when the image is opened or read.
 
+### Read one page at a time
+
+`LoadStream` and `Options.LoadStream` read PDF, DOCX, PNG and JPEG from an open file. Keep the source contents stable until the stream closes. `Next()` yields one page in source order. For PDFs and DOCX, the first call prepares information shared across pages so the stream can preserve layout and pagination.
+
+```go
+func extract(path string, markdown io.Writer, saveImage func(int, string, io.Reader) error) error {
+    stream, err := pdfextract.LoadStream(path)
+    if err != nil {
+        return err
+    }
+    defer stream.Close()
+
+    for {
+        page, err := stream.Next()
+        if err == io.EOF {
+            return nil
+        }
+        if err != nil {
+            return err
+        }
+        if _, err := io.WriteString(markdown, page.Markdown+"\n"); err != nil {
+            return err
+        }
+        for _, img := range page.Images {
+            if img.Error != "" {
+                continue
+            }
+            reader, err := img.Open()
+            if err != nil {
+                return err
+            }
+            copyErr := saveImage(page.Number, img.ID, reader)
+            if err := errors.Join(copyErr, reader.Close()); err != nil {
+                return err
+            }
+        }
+    }
+}
+```
+
+Read each image within the `saveImage` callback. The page number and image ID can be used to choose its destination. The next `Next()` or `Close()` expires usable images and their open readers, which then report `fs.ErrClosed`. Markdown and page metadata stay usable for as long as you keep them. The stream releases its file at EOF or a fatal error. Call `Close()` when stopping early.
+
+For an upload or another sequential input, use `LoadStreamReader(name, r)` or `Options.LoadStreamReader(name, r)` with an `io.Reader`. The loader copies the input to a private temporary file up to the configured input limit, then opens it for random-access extraction. The stream removes that file on completion, error or early close. The caller owns the original reader, including any deadlines and closing it. `stream.Info()` reports the source name, detected format and page contract version.
+
 ## Page contract
 
 | Go field | JSON field | What it contains |
@@ -78,9 +122,12 @@ func main() {
 ./bin/ocr extract -input report.pdf -pages 1,3-5 -page-markers
 ./bin/ocr extract -input report.docx -output report.md -layout-json report.json
 ./bin/ocr extract -input protected.pdf -password-file owner.txt -output report.md -require-complete
+./bin/ocr extract -input - -page-markers < report.pdf
 ```
 
-The default destination is stdout. `-pages` preserves the original page numbers. `-layout-json` writes JSON and exports image assets to a sibling `report.images/` directory with relative paths. The CLI places OCR and review notices next to their page and reports affected numbers on stderr. The API and JSON keep operational notices in metadata.
+The CLI publishes Markdown page by page to stdout by default. A fatal error or an out-of-range `-pages` selection discovered at the end may leave Markdown already written there. File destinations are each published by atomic rename after extraction and page-range validation. `-input -` reads stdin to EOF before opening the document. `-pages` preserves the original page numbers.
+
+`-layout-json` writes JSON and exports image assets as it processes each page. Assets use relative paths in a sibling `report.images/` directory. The CLI places OCR and review notices next to their page and reports affected numbers on stderr. The API and JSON keep operational notices in metadata.
 
 With `-require-complete`, exit code **3** means the available output was written and at least one selected page needs OCR, review or attention to an omission. Exit codes **0**, **1** and **2** indicate success, an extraction or I/O error, and invalid arguments respectively. Run `./bin/ocr extract -h` for the full set of options.
 
@@ -97,6 +144,10 @@ Measured on an Apple M5 with 24 GiB RAM, macOS 26.6.2 and Go 1.27.0, with a warm
 | 500 mixed PDFs, four concurrent CLI processes | **476 outputs in 24.80 s** (**19.19 outputs/s**), comprising 75 complete and 401 partial documents. The remaining 24 inputs returned errors. |
 
 The included two-page synthetic benchmark measured **0.469 ms/op**. Its reproduction command, the real-corpus timing boundaries and memory measurements are in the [benchmark notes](docs/benchmarks.md).
+
+In a 256-page mixed PDF benchmark that opened every image, `LoadStream` reduced peak RSS from **288.4 MiB to 16.4 MiB**. Median total time increased from **1.36 s to 1.44 s**. [Page-by-page measurements](docs/benchmarks.md#page-by-page-extraction)
+
+With the same PDF and `-layout-json`, the streaming CLI reduced peak RSS from **287.1 MiB to 16.3 MiB** when reading by path. [CLI measurements](docs/benchmarks.md#streaming-cli)
 
 ## Testing
 

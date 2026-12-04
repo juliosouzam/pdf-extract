@@ -53,6 +53,34 @@ func TestR3DecryptsStringsAndFilteredStreams(t *testing.T) {
 	}
 }
 
+func TestR3ReaderAtDecryptsStreamPayloadOnDemand(t *testing.T) {
+	path := testfixture.EncryptedPDF(t, "restricted-r3.pdf")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := OpenReaderAt(bytes.NewReader(data), int64(len(data)), Options{Password: "test-owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages, err := doc.Pages()
+	if err != nil || len(pages) != 1 {
+		t.Fatalf("pages = %d, err = %v", len(pages), err)
+	}
+	streamValue, err := doc.Resolve(pages[0].Contents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := streamValue.(*Stream)
+	if stream.Data != nil {
+		t.Fatal("encrypted stream payload loaded before Decode")
+	}
+	decoded, err := doc.Decode(stream)
+	if err != nil || !bytes.Contains(decoded, []byte("Permission sample")) {
+		t.Fatalf("decoded = %q, err = %v", decoded, err)
+	}
+}
+
 func TestR3PermissionsAndPasswordErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name, password string

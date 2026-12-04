@@ -18,6 +18,8 @@ import (
 	"github.com/juliosouzam/pdf-extract/internal/pdfmd"
 )
 
+const _documentFormatVersion = "document-pages/1"
+
 // Options configures native layout and resource ceilings. The zero value uses
 // automatic columns, tables and running headers, a 128 MiB input limit and
 // a 256 MiB limit for expanded content.
@@ -37,43 +39,34 @@ func Load(path string) (*Document, error) {
 
 // Load reads the entire document using these options.
 func (o Options) Load(path string) (*Document, error) {
-	if o.MaxBytes == 0 {
-		o.MaxBytes = 128 << 20
-	}
-	if o.MaxDecodedBytes == 0 {
-		o.MaxDecodedBytes = 256 << 20
-	}
-	if o.MaxBytes < 1 || o.MaxBytes > 2<<30 || o.MaxDecodedBytes < 1 || o.MaxDecodedBytes > 2<<30 {
-		return nil, errors.New("document byte limits must be positive and at most 2 GiB")
-	}
-	if o.Columns != "" && o.Columns != "auto" && o.Columns != "1" && o.Columns != "2" {
-		return nil, errors.New("columns must be auto, 1 or 2")
+	o, err := o.normalized()
+	if err != nil {
+		return nil, err
 	}
 	data, err := readSnapshot(path, o.MaxBytes)
 	if err != nil {
 		return nil, err
 	}
 	name := filepath.Base(path)
-	format := "pdf"
+	format, err := detectFormat(data)
+	if err != nil {
+		return nil, err
+	}
 	var raw *document.Document
-	switch {
-	case bytes.HasPrefix(data, []byte("PK\x03\x04")), bytes.HasPrefix(data, []byte("PK\x05\x06")):
-		format = "docx"
+	switch format {
+	case "docx":
 		raw, err = docx.Extract(bytes.NewReader(data), int64(len(data)), name, o.MaxDecodedBytes)
-	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")), bytes.HasPrefix(data, []byte("\xff\xd8\xff")):
-		raw, format, err = standaloneImage(data, name, o.MaxDecodedBytes)
-	case bytes.HasPrefix(data, []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")):
-		return nil, errors.New("contêiner OLE (.doc binário ou Office criptografado) sem suporte")
+	case "png", "jpeg":
+		var page document.Page
+		page, format, err = rasterPage(bytes.NewReader(data), int64(len(data)), o.MaxDecodedBytes)
+		raw = &document.Document{Source: name, Pages: []document.Page{page}}
 	default:
-		raw, err = pdfmd.ExtractBytes(data, name, pdfmd.Options{
-			Columns: o.Columns, KeepRunning: !o.OmitRunning, Tables: !o.DisableTables,
-			MaxBytes: o.MaxBytes, MaxDecodedBytes: o.MaxDecodedBytes, Password: o.Password,
-		})
+		raw, err = pdfmd.ExtractBytes(data, name, o.pdfOptions())
 	}
 	if err != nil {
 		return nil, fmt.Errorf("extrair %s: %w", name, err)
 	}
-	d := &Document{Source: name, Format: format, FormatVersion: "document-pages/1", Warnings: raw.Warnings, Pages: make([]Page, len(raw.Pages))}
+	d := &Document{Source: name, Format: format, FormatVersion: _documentFormatVersion, Warnings: raw.Warnings, Pages: make([]Page, len(raw.Pages))}
 	var classifier pageclass.Classifier
 	for i := range raw.Pages {
 		d.Pages[i] = extractedPage(&raw.Pages[i], &classifier)
@@ -81,28 +74,76 @@ func (o Options) Load(path string) (*Document, error) {
 	return d, nil
 }
 
-func readSnapshot(path string, limit int64) ([]byte, error) {
+func (o Options) normalized() (Options, error) {
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 128 << 20
+	}
+	if o.MaxDecodedBytes == 0 {
+		o.MaxDecodedBytes = 256 << 20
+	}
+	if o.MaxBytes < 1 || o.MaxBytes > 2<<30 || o.MaxDecodedBytes < 1 || o.MaxDecodedBytes > 2<<30 {
+		return o, errors.New("document byte limits must be positive and at most 2 GiB")
+	}
+	if o.Columns != "" && o.Columns != "auto" && o.Columns != "1" && o.Columns != "2" {
+		return o, errors.New("columns must be auto, 1 or 2")
+	}
+	return o, nil
+}
+
+func (o Options) pdfOptions() pdfmd.Options {
+	return pdfmd.Options{
+		Columns: o.Columns, KeepRunning: !o.OmitRunning, Tables: !o.DisableTables,
+		MaxBytes: o.MaxBytes, MaxDecodedBytes: o.MaxDecodedBytes, Password: o.Password,
+	}
+}
+
+func detectFormat(data []byte) (string, error) {
+	switch {
+	case bytes.HasPrefix(data, []byte("PK\x03\x04")), bytes.HasPrefix(data, []byte("PK\x05\x06")):
+		return "docx", nil
+	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+		return "png", nil
+	case bytes.HasPrefix(data, []byte("\xff\xd8\xff")):
+		return "jpeg", nil
+	case bytes.HasPrefix(data, []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")):
+		return "", errors.New("contêiner OLE (.doc binário ou Office criptografado) sem suporte")
+	default:
+		return "pdf", nil
+	}
+}
+
+func openDocumentFile(path string, limit int64) (*os.File, int64, error) {
 	// Check the path before Open so a named pipe cannot block the loader.
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular document: %s", path)
+		return nil, 0, fmt.Errorf("not a regular document: %s", path)
 	}
 	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err = f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	size := info.Size()
+	if !info.Mode().IsRegular() || size < 0 || size > limit || int64(int(size)) != size || int(size) < 0 {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("document exceeds size limit or is not a regular file: %s", path)
+	}
+	return f, size, nil
+}
+
+func readSnapshot(path string, limit int64) ([]byte, error) {
+	f, size, err := openDocumentFile(path, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	info, err = f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	size := info.Size()
-	if !info.Mode().IsRegular() || size < 0 || size > limit || int64(int(size)) != size || int(size) < 0 {
-		return nil, fmt.Errorf("document exceeds size limit or is not a regular file: %s", path)
-	}
 	data := make([]byte, int(size))
 	if _, err := io.ReadFull(f, data); err != nil {
 		return nil, fmt.Errorf("read document: %w", err)
@@ -117,30 +158,29 @@ func readSnapshot(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func standaloneImage(data []byte, name string, maxDecoded int64) (*document.Document, string, error) {
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+func rasterPage(src io.ReaderAt, size, maxDecoded int64) (document.Page, string, error) {
+	cfg, format, err := image.DecodeConfig(io.NewSectionReader(src, 0, size))
 	if err != nil {
-		return nil, "", err
+		return document.Page{}, "", err
 	}
 	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 12000 || cfg.Height > 12000 {
-		return nil, "", errors.New("image dimensions exceed limits")
+		return document.Page{}, "", errors.New("image dimensions exceed limits")
 	}
 	pixels := int64(cfg.Width) * int64(cfg.Height)
 	if pixels > 24_000_000 || pixels > maxDecoded/8 {
-		return nil, "", errors.New("image exceeds decoded byte limit")
+		return document.Page{}, "", errors.New("image exceeds decoded byte limit")
 	}
-	// A standalone raster is the whole input. Validate its compressed data
-	// before reporting a successful extraction, then retain the original bytes.
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-		return nil, "", err
+	// Validate the raster before reporting a successful extraction.
+	if _, _, err := image.Decode(io.NewSectionReader(src, 0, size)); err != nil {
+		return document.Page{}, "", err
 	}
 	im := document.NewImage("p1-i1", "image/"+format, cfg.Width, cfg.Height, func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(data)), nil
+		return io.NopCloser(io.NewSectionReader(src, 0, size)), nil
 	})
 	im.Bounds = &document.Box{Width: float64(cfg.Width), Height: float64(cfg.Height)}
 	im.SourceOrder = 1
 	p := document.Page{Number: 1, Width: im.Bounds.Width, Height: im.Bounds.Height, Pagination: "raster", Images: []document.Image{im}}
-	return &document.Document{Source: name, Pages: []document.Page{p}}, format, nil
+	return p, format, nil
 }
 
 func extractedPage(p *document.Page, classifier *pageclass.Classifier) Page {

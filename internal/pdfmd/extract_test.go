@@ -1,7 +1,9 @@
 package pdfmd
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +171,45 @@ func TestPageFilterAndKeepRunning(t *testing.T) {
 	}
 	if !strings.Contains(plain(doc), "1. Objetivo") || !strings.Contains(plain(doc), "LABORATÓRIO DE EXTRAÇÃO") {
 		t.Fatal("keep-running ignored")
+	}
+}
+
+func TestOpenStreamMatchesDocumentPages(t *testing.T) {
+	data, err := os.ReadFile(testfixture.PDF(t, "01-relatorio-nativo.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Columns: "auto", Tables: true}
+	want, err := ExtractBytes(data, "fixture.pdf", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := OpenStream(bytes.NewReader(data), int64(len(data)), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	for i := range want.Pages {
+		got, nextErr := stream.Next()
+		if nextErr != nil {
+			t.Fatalf("page %d: %v", i+1, nextErr)
+		}
+		if got.Number != want.Pages[i].Number || len(got.Spans) != len(want.Pages[i].Spans) || len(got.Blocks) != len(want.Pages[i].Blocks) || len(got.Images) != len(want.Pages[i].Images) {
+			t.Fatalf("page %d shape differs: got spans/blocks/images %d/%d/%d want %d/%d/%d", i+1, len(got.Spans), len(got.Blocks), len(got.Images), len(want.Pages[i].Spans), len(want.Pages[i].Blocks), len(want.Pages[i].Images))
+		}
+		for j := range got.Spans {
+			if got.Spans[j].Text != want.Pages[i].Spans[j].Text || got.Spans[j].Box != want.Pages[i].Spans[j].Box {
+				t.Fatalf("page %d span %d differs: got %#v want %#v", i+1, j, got.Spans[j], want.Pages[i].Spans[j])
+			}
+		}
+		for j := range got.Blocks {
+			if got.Blocks[j].Type != want.Pages[i].Blocks[j].Type || got.Blocks[j].Text != want.Pages[i].Blocks[j].Text {
+				t.Fatalf("page %d block %d differs: got %#v want %#v", i+1, j, got.Blocks[j], want.Pages[i].Blocks[j])
+			}
+		}
+	}
+	if _, err := stream.Next(); err != io.EOF {
+		t.Fatalf("stream end = %v, want io.EOF", err)
 	}
 }
 

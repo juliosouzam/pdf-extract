@@ -3,6 +3,8 @@ package docx
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -32,6 +34,12 @@ func testParts(word, body string) map[string][]byte {
 
 func readTestPackage(t *testing.T, files map[string][]byte, limit int64) (*DocumentResult, error) {
 	t.Helper()
+	data := testArchive(t, files)
+	return Extract(bytes.NewReader(data), int64(len(data)), "renamed.docx", limit)
+}
+
+func testArchive(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
 	var data bytes.Buffer
 	w := zip.NewWriter(&data)
 	for name, value := range files {
@@ -46,11 +54,7 @@ func readTestPackage(t *testing.T, files map[string][]byte, limit int64) (*Docum
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	d, err := Extract(bytes.NewReader(data.Bytes()), int64(data.Len()), "renamed.docx", limit)
-	if err != nil {
-		return nil, err
-	}
-	return (*DocumentResult)(d), nil
+	return data.Bytes()
 }
 
 type DocumentResult = document.Document
@@ -78,6 +82,40 @@ func TestWordPagesAndImage(t *testing.T) {
 	}
 }
 
+func assertStreamMatchesExtract(t *testing.T, files map[string][]byte) {
+	t.Helper()
+	data := testArchive(t, files)
+	want, err := Extract(bytes.NewReader(data), int64(len(data)), "x.docx", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := OpenStream(bytes.NewReader(data), int64(len(data)), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	for i := range want.Pages {
+		page, err := stream.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotJSON, err := json.Marshal(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON, err := json.Marshal(want.Pages[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotJSON, wantJSON) {
+			t.Fatalf("page %d differs\ngot  %s\nwant %s", i+1, gotJSON, wantJSON)
+		}
+	}
+	if _, err := stream.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("final Next error = %v", err)
+	}
+}
+
 func TestBreakPairDeduplicatesAndFinalBreakPreservesPage(t *testing.T) {
 	body := `<w:p><w:r><w:t>A</w:t><w:br w:type="page"/><w:lastRenderedPageBreak/></w:r></w:p>`
 	d, err := readTestPackage(t, testParts(_word, body), 1<<20)
@@ -87,6 +125,7 @@ func TestBreakPairDeduplicatesAndFinalBreakPreservesPage(t *testing.T) {
 	if len(d.Pages) != 2 || !d.Pages[1].BlankNative {
 		t.Fatalf("pages = %+v", d.Pages)
 	}
+	assertStreamMatchesExtract(t, testParts(_word, body))
 }
 
 func TestSectionHeaderAndFootnoteAreAttached(t *testing.T) {
@@ -106,6 +145,7 @@ func TestSectionHeaderAndFootnoteAreAttached(t *testing.T) {
 	if !header || !note {
 		t.Fatalf("blocks = %+v", d.Pages[0].Blocks)
 	}
+	assertStreamMatchesExtract(t, files)
 }
 
 func TestImageCropAfterBlipUsesVisiblePixels(t *testing.T) {
@@ -145,6 +185,7 @@ func TestContinuousSectionSharesPage(t *testing.T) {
 	if len(d.Pages) != 1 || len(d.Pages[0].Blocks) != 2 {
 		t.Fatalf("pages = %+v", d.Pages)
 	}
+	assertStreamMatchesExtract(t, testParts(_word, body))
 }
 
 func TestPackageBoundsAndTargets(t *testing.T) {

@@ -14,7 +14,7 @@ var (
 )
 
 func main() {
-	err := run(os.Args[1:], os.Stdout, os.Stderr)
+	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -30,7 +30,7 @@ func main() {
 	os.Exit(exitCode)
 }
 
-func run(args []string, stdout, stderr io.Writer) error {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		usage(stderr)
 		return errUsage
@@ -39,7 +39,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		usage(stderr)
 		return errUsage
 	}
-	return runExtract(args[1:], stdout, stderr)
+	return runExtract(args[1:], stdin, stdout, stderr)
 }
 
 func usage(w io.Writer) {

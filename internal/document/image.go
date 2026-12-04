@@ -31,6 +31,12 @@ func NewImage(id, mediaType string, width, height int, open func() (io.ReadClose
 	return Image{ID: id, MediaType: mediaType, Width: width, Height: height, open: open}
 }
 
+// WithImageOpener returns the same occurrence with a different content reader.
+func WithImageOpener(i Image, open func() (io.ReadCloser, error)) Image {
+	i.open = open
+	return i
+}
+
 // Open returns an independent reader of a usable image file. The caller
 // closes the reader. Reopening an occurrence never reopens the source path.
 func (i Image) Open() (io.ReadCloser, error) {

@@ -49,39 +49,47 @@ func augmentPages(p parts, main string, links map[string]relationship, pages []d
 	state := linkedState{mediaLimit: mediaLimit, remainingText: outputLimit, remainingItems: 250000, relationships: make(map[string]map[string]relationship), media: make(map[linkedMediaKey]document.Image)}
 	sectionIndex := 0
 	for i := range pages {
-		bodyBlocks := pages[i].Blocks
-		bodySpans := pages[i].Spans
-		bodyImages := pages[i].Images
-		pages[i].Blocks = nil
-		pages[i].Spans = nil
-		pages[i].Images = nil
-		for sectionIndex+1 < len(sections) && sections[sectionIndex].Last < pages[i].Number {
-			sectionIndex++
-		}
-		section := sections[sectionIndex]
-		if sectionIndex+1 < len(sections) && sections[sectionIndex+1].First <= pages[i].Number {
-			markSupplementIncomplete(&pages[i], "DOCX: continuous sections share a logical page; header and footer use its opening section")
-		}
-		if err := appendSectionKind(p, main, links, &pages[i], pages[i].Number, section, "header", cache, &state); err != nil {
+		if err := augmentPage(p, main, links, &pages[i], sections, &sectionIndex, notes[pages[i].Number], cache, noteCache, &state); err != nil {
 			return err
-		}
-		pages[i].Blocks = append(pages[i].Blocks, bodyBlocks...)
-		pages[i].Spans = append(pages[i].Spans, bodySpans...)
-		pages[i].Images = append(pages[i].Images, bodyImages...)
-		if err := appendNoteParts(p, main, links, &pages[i], notes[pages[i].Number], noteCache, &state); err != nil {
-			return err
-		}
-		if err := appendSectionKind(p, main, links, &pages[i], pages[i].Number, section, "footer", cache, &state); err != nil {
-			return err
-		}
-		for j := range pages[i].Spans {
-			pages[i].Spans[j].Order = j + 1
-		}
-		for j := range pages[i].Images {
-			pages[i].Images[j].ID = fmt.Sprintf("p%d-image-%d", pages[i].Number, j+1)
-			pages[i].Images[j].SourceOrder = j + 1
 		}
 	}
+	return nil
+}
+
+func augmentPage(
+	p parts, main string, links map[string]relationship, page *document.Page,
+	sections []sectionInfo, sectionIndex *int, notes []noteRef,
+	cache map[string][]supplementParagraph, noteCache map[string]map[string][]supplementParagraph, state *linkedState,
+) error {
+	bodyBlocks, bodySpans, bodyImages := page.Blocks, page.Spans, page.Images
+	page.Blocks, page.Spans, page.Images = nil, nil, nil
+	for *sectionIndex+1 < len(sections) && sections[*sectionIndex].Last < page.Number {
+		*sectionIndex++
+	}
+	section := sections[*sectionIndex]
+	if *sectionIndex+1 < len(sections) && sections[*sectionIndex+1].First <= page.Number {
+		markSupplementIncomplete(page, "DOCX: continuous sections share a logical page; header and footer use its opening section")
+	}
+	if err := appendSectionKind(p, main, links, page, page.Number, section, "header", cache, state); err != nil {
+		return err
+	}
+	page.Blocks = append(page.Blocks, bodyBlocks...)
+	page.Spans = append(page.Spans, bodySpans...)
+	page.Images = append(page.Images, bodyImages...)
+	if err := appendNoteParts(p, main, links, page, notes, noteCache, state); err != nil {
+		return err
+	}
+	if err := appendSectionKind(p, main, links, page, page.Number, section, "footer", cache, state); err != nil {
+		return err
+	}
+	for j := range page.Spans {
+		page.Spans[j].Order = j + 1
+	}
+	for j := range page.Images {
+		page.Images[j].ID = fmt.Sprintf("p%d-image-%d", page.Number, j+1)
+		page.Images[j].SourceOrder = j + 1
+	}
+	page.BlankNative = len(page.Blocks) == 0 && len(page.Images) == 0 && !page.Partial
 	return nil
 }
 

@@ -28,17 +28,19 @@ type objectStream struct {
 	nums, offsets []int
 }
 
-// Document owns bounded in-memory file data and lazily resolved object caches.
+// Document owns PDF indexes and lazily resolved object caches.
 // A Document must not be used concurrently without external synchronization.
 type Document struct {
 	trailer       Dict
 	data          []byte
+	source        *sourceWindow
 	opts          Options
 	entries       map[int]xrefEntry
 	objects       map[Ref]Value
 	reading       map[Ref]bool
 	decoded       map[*Stream][]byte
 	decodedBytes  int64
+	decodedSizes  map[int]int64
 	objectStreams map[int]*objectStream
 	security      *pdfSecurity
 }
@@ -75,6 +77,123 @@ func Open(path string, opts Options) (*Document, error) {
 // point lets bounded callers hash and parse a file in one read.
 func OpenBytes(data []byte, opts Options) (*Document, error) {
 	return openBytes(data, opts)
+}
+
+// OpenReaderAt indexes a PDF without taking a snapshot of the source. The
+// caller owns the source and must keep its contents stable during extraction.
+func OpenReaderAt(src io.ReaderAt, size int64, opts Options) (*Document, error) {
+	if src == nil {
+		return nil, errors.New("nil PDF ReaderAt")
+	}
+	opts, err := opts.normalized()
+	if err != nil {
+		return nil, err
+	}
+	if size < 0 || size > opts.MaxBytes || size > int64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: PDF source exceeds configured byte limit", ErrLimit)
+	}
+	if size == 0 {
+		return nil, errors.New("empty PDF source")
+	}
+	header, err := readAt(src, size, 0, min(size, 1024))
+	if err != nil {
+		return nil, fmt.Errorf("read PDF header: %w", err)
+	}
+	pdfHeader := bytes.Index(header, []byte("%PDF-"))
+	if pdfHeader < 0 {
+		return nil, errors.New("not a PDF: missing %PDF- header")
+	}
+	source := newSourceWindow(src, int(size))
+	offset, err := findStartXRef(source)
+	if err != nil {
+		return nil, err
+	}
+	if pdfHeader > 0 && !hasXRefAt(parser{source: source, pos: offset}) && offset < int(size)-pdfHeader &&
+		hasXRefAt(parser{source: source, pos: offset + pdfHeader}) {
+		src = io.NewSectionReader(src, int64(pdfHeader), size-int64(pdfHeader))
+		source = newSourceWindow(src, int(size)-pdfHeader)
+	}
+	d := &Document{
+		source:        source,
+		opts:          opts,
+		trailer:       make(Dict),
+		entries:       make(map[int]xrefEntry),
+		objects:       make(map[Ref]Value),
+		reading:       make(map[Ref]bool),
+		decoded:       make(map[*Stream][]byte),
+		decodedSizes:  make(map[int]int64),
+		objectStreams: make(map[int]*objectStream),
+	}
+	if err = d.readXRefChain(offset, make(map[int]bool), 0); err != nil {
+		return nil, err
+	}
+	if d.trailer["Encrypt"] != nil {
+		if err := d.configureSecurity(opts.Password); err != nil {
+			return nil, err
+		}
+	}
+	d.opts.Password = ""
+	if d.trailer["Root"] == nil {
+		return nil, errors.New("PDF trailer has no /Root catalog")
+	}
+	d.ResetPageCache()
+	return d, nil
+}
+
+func newSourceWindow(src io.ReaderAt, size int) *sourceWindow {
+	return &sourceWindow{reader: src, size: size, data: make([]byte, 0, _sourceWindowSize)}
+}
+
+func findStartXRef(src *sourceWindow) (int, error) {
+	marker := []byte("startxref")
+	const blockSize = 64 << 10
+	block := make([]byte, min(src.size, blockSize))
+	for end := src.size; end > 0; {
+		start := max(0, end-len(block))
+		data := block[:end-start]
+		n, err := src.reader.ReadAt(data, int64(start))
+		if n != len(data) || (err != nil && err != io.EOF) {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, fmt.Errorf("read PDF trailer: %w", err)
+		}
+		if i := bytes.LastIndex(data, marker); i >= 0 {
+			p := parser{source: src, pos: start + i + len(marker)}
+			v, err := p.value(0)
+			if err != nil {
+				return 0, fmt.Errorf("startxref: %w", err)
+			}
+			offset, err := integer(v)
+			if err != nil || offset < 0 || offset >= src.size {
+				return 0, errors.New("invalid startxref offset")
+			}
+			return offset, nil
+		}
+		if start == 0 {
+			break
+		}
+		end = start + len(marker) - 1
+	}
+	return 0, errors.New("PDF has no startxref; repair the file before extracting")
+}
+
+func (d *Document) fileSize() int {
+	if d.source != nil {
+		return d.source.size
+	}
+	return len(d.data)
+}
+
+func readAt(src io.ReaderAt, size, offset, length int64) ([]byte, error) {
+	if offset < 0 || length < 0 || offset > size || length > size-offset || length > int64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("read range outside PDF source")
+	}
+	data := make([]byte, int(length))
+	if _, err := io.ReadFull(io.NewSectionReader(src, offset, length), data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // OpenFile reads a PDF from the start of an already opened file.
@@ -186,7 +305,10 @@ func hasXRefHeader(data []byte, offset int) bool {
 	if offset < 0 || offset >= len(data) {
 		return false
 	}
-	p := parser{data: data, pos: offset}
+	return hasXRefAt(parser{data: data, pos: offset})
+}
+
+func hasXRefAt(p parser) bool {
 	word, err := p.word()
 	if err != nil {
 		return false
@@ -224,7 +346,7 @@ func (d *Document) readXRefChain(offset int, seen map[int]bool, depth int) error
 	// Hybrid-reference PDFs place compressed entries in a supplemental stream.
 	if raw := trailer["XRefStm"]; raw != nil {
 		supp, err := integer(raw)
-		if err != nil || supp < 0 || supp >= len(d.data) {
+		if err != nil || supp < 0 || supp >= d.fileSize() {
 			return errors.New("invalid /XRefStm offset")
 		}
 		if supp == offset {
@@ -254,7 +376,7 @@ func (d *Document) readXRefChain(offset int, seen map[int]bool, depth int) error
 	}
 	if prev := trailer["Prev"]; prev != nil {
 		p, err := integer(prev)
-		if err != nil || p < 0 || p >= len(d.data) {
+		if err != nil || p < 0 || p >= d.fileSize() {
 			return errors.New("invalid /Prev xref offset")
 		}
 		return d.readXRefChain(p, seen, depth+1)
@@ -263,10 +385,18 @@ func (d *Document) readXRefChain(offset int, seen map[int]bool, depth int) error
 }
 
 func (d *Document) readXRefSection(offset int) (map[int]xrefEntry, Dict, error) {
-	if offset < 0 || offset >= len(d.data) {
+	if offset < 0 || offset >= d.fileSize() {
 		return nil, nil, errors.New("xref offset outside file")
 	}
-	p := parser{data: d.data, pos: offset}
+	p := parser{data: d.data, source: d.source, pos: offset}
+	entries, trailer, err := d.parseXRefSection(&p, offset)
+	if p.err != nil {
+		return nil, nil, p.err
+	}
+	return entries, trailer, err
+}
+
+func (d *Document) parseXRefSection(p *parser, offset int) (map[int]xrefEntry, Dict, error) {
 	w, err := p.word()
 	if err != nil {
 		return nil, nil, err
@@ -486,10 +616,18 @@ func (d *Document) get(r Ref) (Value, error) {
 }
 
 func (d *Document) parseIndirect(offset int, want *Ref) (Value, error) {
-	if offset < 0 || offset >= len(d.data) {
+	if offset < 0 || offset >= d.fileSize() {
 		return nil, errors.New("object offset outside file")
 	}
-	p := parser{data: d.data, pos: offset}
+	p := parser{data: d.data, source: d.source, pos: offset}
+	value, err := d.parseIndirectValue(&p, want)
+	if p.err != nil {
+		return nil, p.err
+	}
+	return value, err
+}
+
+func (d *Document) parseIndirectValue(p *parser, want *Ref) (Value, error) {
 	ns, e := p.word()
 	if e != nil {
 		return nil, e
@@ -534,16 +672,16 @@ func (d *Document) parseIndirect(offset int, want *Ref) (Value, error) {
 			return nil, errors.New("stream has no dictionary")
 		}
 		// The stream keyword is followed by an EOL, never arbitrary token data.
-		for p.pos < len(p.data) && (p.data[p.pos] == ' ' || p.data[p.pos] == '\t') {
+		for p.more(p.pos) && (p.at(p.pos) == ' ' || p.at(p.pos) == '\t') {
 			p.pos++
 		}
-		if p.pos >= len(p.data) {
+		if !p.more(p.pos) {
 			return nil, errors.New("truncated stream")
 		}
-		switch p.data[p.pos] {
+		switch p.at(p.pos) {
 		case '\r':
 			p.pos++
-			if p.pos < len(p.data) && p.data[p.pos] == '\n' {
+			if p.more(p.pos) && p.at(p.pos) == '\n' {
 				p.pos++
 			}
 		case '\n':
@@ -562,10 +700,19 @@ func (d *Document) parseIndirect(offset int, want *Ref) (Value, error) {
 			}
 		}
 		length, e := integer(lengthValue)
-		if e != nil || length < 0 || length > len(d.data)-p.pos {
+		if e != nil || length < 0 || length > d.fileSize()-p.pos {
 			return nil, errors.New("invalid or missing stream /Length")
 		}
-		st := &Stream{Dict: dict, Data: d.data[p.pos : p.pos+length]}
+		st := &Stream{Dict: dict}
+		if d.source == nil {
+			st.Data = d.data[p.pos : p.pos+length]
+		} else {
+			src, offset := d.source, p.pos
+			st.offset, st.encodedSize = offset, length
+			st.load = func() ([]byte, error) {
+				return readAt(src.reader, int64(src.size), int64(offset), int64(length))
+			}
+		}
 		p.pos += length
 		word, e = p.word()
 		if e != nil || word != "endstream" {

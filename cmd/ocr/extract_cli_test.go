@@ -19,7 +19,7 @@ func TestExtractReportsRequiredOCRAndPreservesMarkdown(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	err := runExtract([]string{
 		"-input", testfixture.PDF(t, "06-somente-imagem.pdf"),
-	}, &stdout, &stderr)
+	}, nil, &stdout, &stderr)
 	if err != nil {
 		t.Fatalf("default extract: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestExtractReportsRequiredOCRAndPreservesMarkdown(t *testing.T) {
 	err = runExtract([]string{
 		"-input", testfixture.PDF(t, "06-somente-imagem.pdf"),
 		"-require-complete",
-	}, &stdout, &stderr)
+	}, nil, &stdout, &stderr)
 	if !errors.Is(err, errPartialExtraction) {
 		t.Fatalf("require-complete error = %v", err)
 	}
@@ -69,10 +69,10 @@ func TestExtractWithLocalPasswordFile(t *testing.T) {
 	}
 	src := testfixture.EncryptedPDF(t, "restricted-r3.pdf")
 	var stdout, stderr bytes.Buffer
-	if err := run([]string{"extract", "-input", src, "-password-file", f}, &stdout, &stderr); err != nil || !strings.Contains(stdout.String(), "Permission sample") {
+	if err := run([]string{"extract", "-input", src, "-password-file", f}, nil, &stdout, &stderr); err != nil || !strings.Contains(stdout.String(), "Permission sample") {
 		t.Fatalf("output = %q, err = %v", stdout.String(), err)
 	}
-	if err := run([]string{"extract", "-input", src, "-password-file", f, "-output", f}, &stdout, &stderr); err == nil {
+	if err := run([]string{"extract", "-input", src, "-password-file", f, "-output", f}, nil, &stdout, &stderr); err == nil {
 		t.Fatal("accepted the credential file as output")
 	}
 	if data, err := os.ReadFile(f); err != nil || string(data) != "test-owner\r\n" {
@@ -91,14 +91,8 @@ func TestExportJSONFailsWithoutReplacingPreviousJSON(t *testing.T) {
 	if err := os.WriteFile(assetDir, []byte("directory collision"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	doc := &pdfextract.Document{
-		Pages: []pdfextract.Page{{Number: 1, Images: []pdfextract.Image{
-			document.NewImage("image", "image/png", 1, 1, func() (io.ReadCloser, error) {
-				return io.NopCloser(strings.NewReader("image")), nil
-			}),
-		}}},
-	}
-	if err := exportJSON(layout, doc); err == nil {
+	input := testfixture.PDF(t, "06-somente-imagem.pdf")
+	if err := runExtract([]string{"-input", input, "-layout-json", layout}, nil, io.Discard, io.Discard); err == nil {
 		t.Fatal("asset directory collision was accepted")
 	}
 	got, err := os.ReadFile(layout)
@@ -113,40 +107,49 @@ func TestExportJSONFailsWithoutReplacingPreviousJSON(t *testing.T) {
 func TestExportJSONKeepsImageReadFailuresInJSON(t *testing.T) {
 	dir := t.TempDir()
 	layout := filepath.Join(dir, "document.json")
-	doc := &pdfextract.Document{
-		Pages: []pdfextract.Page{{Number: 1, Images: []pdfextract.Image{
-			document.NewImage("broken", "image/png", 1, 1, func() (io.ReadCloser, error) {
-				return nil, errors.New("decoder failed")
-			}),
-		}}},
-	}
-	if err := exportJSON(layout, doc); err != nil {
+	page := pdfextract.Page{Number: 1, Images: []pdfextract.Image{
+		document.NewImage("broken", "image/png", 1, 1, func() (io.ReadCloser, error) {
+			return nil, errors.New("decoder failed")
+		}),
+	}}
+	if err := exportPageImages(imageDirectory(layout), &page, make(map[string]string)); err != nil {
 		t.Fatalf("read failure should be recoverable: %v", err)
 	}
-	if doc.Pages[0].Images[0].Error != "decoder failed" || !doc.Pages[0].Metadata.Partial {
-		t.Fatalf("image failure not recorded: %+v", doc.Pages[0])
+	if page.Images[0].Error != "decoder failed" || !page.Metadata.Partial {
+		t.Fatalf("image failure not recorded: %+v", page)
 	}
-	raw, err := os.ReadFile(layout)
+	var raw bytes.Buffer
+	encoder, err := newLayoutWriter(&raw, pdfextract.StreamInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "decoder failed") {
-		t.Fatalf("JSON lacks decoder error: %s", raw)
+	if err := encoder.writePage(page); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw.String(), "decoder failed") {
+		t.Fatalf("JSON lacks decoder error: %s", raw.String())
 	}
 }
 
 func TestExtractJSONPublishesImageSidecar(t *testing.T) {
 	dir := t.TempDir()
 	layout := filepath.Join(dir, "document.json")
+	markdown := filepath.Join(dir, "document.md")
 	var stdout, stderr bytes.Buffer
-	if err := runExtract([]string{
+	err := runExtract([]string{
 		"-input", testfixture.PDF(t, "06-somente-imagem.pdf"),
 		"-layout-json", layout,
-	}, &stdout, &stderr); err != nil {
+		"-output", markdown,
+		"-require-complete",
+	}, nil, &stdout, &stderr)
+	if !errors.Is(err, errPartialExtraction) {
 		t.Fatalf("JSON extract: %v", err)
 	}
-	if stdout.Len() == 0 {
-		t.Fatal("Markdown was not written to stdout")
+	if out := string(readTestOutput(t, markdown)); stdout.Len() != 0 || !strings.Contains(out, "OCR necessário") {
+		t.Fatalf("unexpected Markdown output: file=%q stdout=%q", out, &stdout)
 	}
 	raw, err := os.ReadFile(layout)
 	if err != nil {
@@ -175,12 +178,12 @@ func TestExtractJSONPublishesImageSidecar(t *testing.T) {
 	}
 }
 
-func TestExtractPagesFiltersAfterLoad(t *testing.T) {
+func TestExtractPagesPreservesSourceOrder(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if err := runExtract([]string{
 		"-input", testfixture.PDF(t, "01-relatorio-nativo.pdf"),
 		"-pages", "2",
-	}, &stdout, &stderr); err != nil {
+	}, nil, &stdout, &stderr); err != nil {
 		t.Fatalf("page selection: %v", err)
 	}
 	if strings.Contains(stdout.String(), "Extração de PDFs nativos") {

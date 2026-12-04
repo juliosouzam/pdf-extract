@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,86 @@ import (
 
 	"github.com/juliosouzam/pdf-extract/internal/testfixture"
 )
+
+type countingReaderAt struct {
+	data         []byte
+	payloadStart int64
+	payloadReads int
+}
+
+func TestOpenReaderAtAndWalkPages(t *testing.T) {
+	payload := strings.Repeat("P", 1<<20)
+	data, _ := classicPDF(
+		[]string{
+			"<< /Type /Catalog /Pages 2 0 R >>",
+			"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 10 10] >>",
+			"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+			"<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+			fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(payload), payload),
+			fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(payload), payload),
+		},
+		"/Root 1 0 R",
+	)
+	middle := bytes.Index(data, []byte(payload)) + len(payload)/2
+	src := &countingReaderAt{data: data, payloadStart: int64(middle)}
+	doc, err := OpenReaderAt(src, int64(len(data)), Options{MaxDecodedBytes: int64(2 * len(payload))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.payloadReads != 0 {
+		t.Fatal("opening the PDF fetched a page payload")
+	}
+	var walked []int
+	for range 2 {
+		if err := doc.WalkPages(func(page Page) error {
+			walked = append(walked, page.Number)
+			payloadReads := src.payloadReads
+			value, err := doc.Resolve(page.Contents)
+			if err != nil {
+				return err
+			}
+			stream, ok := value.(*Stream)
+			if !ok || stream.Data != nil || src.payloadReads != payloadReads {
+				return errors.New("page stream payload was loaded before Decode")
+			}
+			if _, err := doc.Decode(stream); err != nil {
+				return err
+			}
+			doc.ResetPageCache()
+			if len(doc.objects) != 0 || len(doc.decoded) != 0 || stream.Data != nil {
+				return errors.New("the PDF retained page data after cache reset")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if src.payloadReads == 0 {
+		t.Fatal("ReaderAt payload was not read by Decode")
+	}
+	if fmt.Sprint(walked) != "[1 2 1 2]" || doc.RemainingDecodedBytes() != 0 {
+		t.Fatalf("walked pages = %v", walked)
+	}
+	pages, err := doc.Pages()
+	if err != nil || len(pages) != 2 {
+		t.Fatalf("Pages = %d, err=%v", len(pages), err)
+	}
+	doc.ResetPageCache()
+}
+
+func (r *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.payloadStart >= off && r.payloadStart < off+int64(len(p)) {
+		r.payloadReads++
+	}
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n != len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
 
 func classicPDF(objects []string, trailer string) ([]byte, int) {
 	return prefixedClassicPDF("", objects, trailer)
@@ -128,15 +209,24 @@ func TestXRefOffsetsWithAPrefix(t *testing.T) {
 		{"header-relative table", append([]byte(prefix), plain...)},
 		{"header-relative stream", append([]byte(prefix), compressedPDF(false)...)},
 		{"header-relative hybrid references", append([]byte(prefix), compressedPDF(true)...)},
+		{"distant startxref", append(append([]byte(nil), plain...), bytes.Repeat([]byte(" "), 128<<10)...)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			doc, err := OpenBytes(tt.data, Options{})
-			if err != nil {
-				t.Fatal(err)
+			var openers = []func() (*Document, error){
+				func() (*Document, error) { return OpenBytes(tt.data, Options{}) },
+				func() (*Document, error) {
+					return OpenReaderAt(bytes.NewReader(tt.data), int64(len(tt.data)), Options{})
+				},
 			}
-			pages, err := doc.Pages()
-			if err != nil || len(pages) != 1 || pages[0].Number != 1 {
-				t.Fatalf("pages = %v, err = %v", pages, err)
+			for i, open := range openers {
+				doc, err := open()
+				if err != nil {
+					t.Fatalf("input mode %d: %v", i, err)
+				}
+				pages, err := doc.Pages()
+				if err != nil || len(pages) != 1 || pages[0].Number != 1 {
+					t.Fatalf("input mode %d: pages = %v, err = %v", i, pages, err)
+				}
 			}
 		})
 	}

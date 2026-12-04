@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,7 +26,7 @@ type extractFlags struct {
 	maxBytes, maxDecoded                int64
 }
 
-func runExtract(args []string, stdout, stderr io.Writer) error {
+func runExtract(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	flags, err := parseExtractFlags(args, stderr)
 	if err != nil {
 		return err
@@ -33,11 +34,25 @@ func runExtract(args []string, stdout, stderr io.Writer) error {
 	if err := validateExtractFlags(flags); err != nil {
 		return err
 	}
+	selection, err := parsePageSelection(flags.pages)
+	if err != nil {
+		return err
+	}
 	if err := distinctPaths(flags.input, flags.output, flags.layout, flags.passwordFile); err != nil {
 		return err
 	}
+	inputPath, outputPath := flags.input, flags.output
+	if outputPath == "-" {
+		outputPath = ""
+	}
+	if inputPath == "-" {
+		inputPath = ""
+		if err := protectStdin(stdin, outputPath, flags.layout, flags.passwordFile); err != nil {
+			return err
+		}
+	}
 	if flags.layout != "" {
-		if err := protectAssetDirectory(flags.layout, flags.input, flags.output, flags.passwordFile); err != nil {
+		if err := protectAssetDirectory(flags.layout, inputPath, outputPath, flags.passwordFile); err != nil {
 			return err
 		}
 	}
@@ -45,53 +60,112 @@ func runExtract(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	doc, err := (pdfextract.Options{
+	options := pdfextract.Options{
 		Columns:         flags.columns,
 		OmitRunning:     !flags.keepRunning,
 		DisableTables:   !flags.tables,
 		MaxBytes:        flags.maxBytes << 20,
 		MaxDecodedBytes: flags.maxDecoded << 20,
 		Password:        password,
-	}).Load(flags.input)
+	}
+	var stream *pdfextract.PageStream
+	if flags.input == "-" {
+		stream, err = options.LoadStreamReader("stdin", stdin)
+	} else {
+		stream, err = options.LoadStream(flags.input)
+	}
 	if err != nil {
 		return err
 	}
-	selected, err := selectPages(flags.pages, doc.Pages)
-	if err != nil {
-		return err
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	return writeExtract(flags, stream, selection, stdout, stderr)
+}
+
+func writeExtract(
+	flags extractFlags, stream *pdfextract.PageStream, selection pageSelection, stdout, stderr io.Writer,
+) error {
+	md := markdownOutput{dst: stdout, markers: flags.pageMarkers}
+	var markdownFile, layoutFile *stagedOutput
+	if flags.output != "-" {
+		var err error
+		markdownFile, err = stageOutput(flags.output)
+		if err != nil {
+			return fmt.Errorf("salvar Markdown: %w", err)
+		}
+		defer markdownFile.discard()
+		md.dst = markdownFile
 	}
-	selectedDoc := copyDocument(doc, selected)
+	var layout *layoutWriter
+	var assets map[string]string
+	var assetDir string
 	if flags.layout != "" {
-		if err := exportJSON(flags.layout, selectedDoc); err != nil {
-			return err
+		var err error
+		layoutFile, err = stageOutput(flags.layout)
+		if err != nil {
+			return fmt.Errorf("salvar JSON: %w", err)
 		}
+		defer layoutFile.discard()
+		layout, err = newLayoutWriter(layoutFile, stream.Info())
+		if err != nil {
+			return fmt.Errorf("serializar JSON: %w", err)
+		}
+		assetDir = imageDirectory(flags.layout)
+		assets = make(map[string]string)
 	}
-	markdown := renderMarkdown(selectedDoc.Pages, flags.pageMarkers)
-	if flags.output == "-" {
-		if _, err := io.WriteString(stdout, markdown); err != nil {
+	diagnostics := extractionDiagnostics{dst: stderr}
+	lastPage, selected := 0, 0
+	for {
+		page, err := stream.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
 			return err
 		}
-	} else if err := atomicWrite(flags.output, []byte(markdown)); err != nil {
+		lastPage = page.Number
+		if !selection.includes(page.Number) {
+			continue
+		}
+		if layout != nil {
+			if err := exportPageImages(assetDir, &page, assets); err != nil {
+				return err
+			}
+			if err := layout.writePage(page); err != nil {
+				return fmt.Errorf("serializar JSON: %w", err)
+			}
+		}
+		if err := md.writePage(page); err != nil {
+			return fmt.Errorf("salvar Markdown: %w", err)
+		}
+		selected++
+		diagnostics.add(page)
+	}
+	if err := selection.validate(lastPage); err != nil {
+		return err
+	}
+	if err := md.finish(); err != nil {
 		return fmt.Errorf("salvar Markdown: %w", err)
 	}
-	partial := writeDiagnostics(stderr, selectedDoc.Warnings, selectedDoc.Pages)
-	if len(partial) != 0 {
-		err := fmt.Errorf("%w nas páginas %v", errPartialExtraction, partial)
-		if flags.requireComplete {
-			return err
+	if layout != nil {
+		if err := layout.finish(); err != nil {
+			return fmt.Errorf("serializar JSON: %w", err)
 		}
-		_, _ = fmt.Fprintln(stderr, err)
-		return nil
 	}
-	_, _ = fmt.Fprintf(stderr, "Extração concluída: %d página(s), %d bytes de Markdown.\n", len(selectedDoc.Pages), len(markdown))
-	return nil
+	if err := publishOutputs(layoutFile, markdownFile); err != nil {
+		return err
+	}
+	return diagnostics.finish(flags.requireComplete, selected, md.written)
 }
 
 func parseExtractFlags(args []string, stderr io.Writer) (extractFlags, error) {
 	var out extractFlags
 	fs := flag.NewFlagSet("extract", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&out.input, "input", "", "arquivo PDF, DOCX, PNG ou JPEG (obrigatório)")
+	fs.StringVar(&out.input, "input", "", "arquivo PDF, DOCX, PNG ou JPEG; - lê da entrada padrão (obrigatório)")
 	fs.StringVar(&out.output, "output", "-", "Markdown de saída; - envia para stdout")
 	fs.StringVar(&out.layout, "layout-json", "", "JSON por página e diretório de imagens ao lado")
 	fs.StringVar(&out.passwordFile, "password-file", "", "arquivo local com a senha do PDF")
@@ -138,67 +212,43 @@ func validateExtractFlags(flags extractFlags) error {
 	return nil
 }
 
-func copyDocument(doc *pdfextract.Document, selected map[int]bool) *pdfextract.Document {
-	out := *doc
-	out.Pages = make([]pdfextract.Page, 0, len(doc.Pages))
-	for _, page := range doc.Pages {
-		if selected != nil && !selected[page.Number] {
-			continue
-		}
-		page.Images = append([]pdfextract.Image{}, page.Images...)
-		out.Pages = append(out.Pages, page)
-	}
-	return &out
+type extractionDiagnostics struct {
+	dst                       io.Writer
+	required, review, partial []int
 }
 
-func renderMarkdown(pages []pdfextract.Page, markers bool) string {
-	var out strings.Builder
-	for _, page := range pages {
-		if markers {
-			fmt.Fprintf(&out, "<!-- page: %d -->\n\n", page.Number)
-		}
-		if page.NeedsOCR {
-			fmt.Fprintf(&out, "> Página %d — OCR necessário.\n\n", page.Number)
-		} else if page.Metadata.OCRStatus == "review" {
-			fmt.Fprintf(&out, "> Página %d — revisão de conteúdo visual recomendada.\n\n", page.Number)
-		}
-		out.WriteString(page.Markdown)
-		if page.Markdown != "" && !strings.HasSuffix(page.Markdown, "\n") {
-			out.WriteByte('\n')
-		}
-		if page.Markdown != "" {
-			out.WriteByte('\n')
-		}
+func (d *extractionDiagnostics) add(page pdfextract.Page) {
+	if page.Metadata.Partial {
+		d.partial = append(d.partial, page.Number)
 	}
-	return strings.TrimRight(out.String(), "\n") + "\n"
+	if page.NeedsOCR {
+		d.required = append(d.required, page.Number)
+	}
+	if page.Metadata.OCRStatus == "review" {
+		d.review = append(d.review, page.Number)
+	}
+	for _, warning := range page.Metadata.Warnings {
+		_, _ = fmt.Fprintf(d.dst, "aviso, página %d: %s\n", page.Number, warning)
+	}
 }
 
-func writeDiagnostics(w io.Writer, documentWarnings []string, pages []pdfextract.Page) []int {
-	for _, warning := range documentWarnings {
-		_, _ = fmt.Fprintf(w, "aviso: %s\n", warning)
+func (d *extractionDiagnostics) finish(requireComplete bool, selected int, markdownBytes int64) error {
+	if len(d.required) > 0 {
+		_, _ = fmt.Fprintf(d.dst, "OCR necessário nas páginas %v.\n", d.required)
 	}
-	var required, review, partial []int
-	for _, page := range pages {
-		if page.Metadata.Partial {
-			partial = append(partial, page.Number)
-		}
-		if page.NeedsOCR {
-			required = append(required, page.Number)
-		}
-		if page.Metadata.OCRStatus == "review" {
-			review = append(review, page.Number)
-		}
-		for _, warning := range page.Metadata.Warnings {
-			_, _ = fmt.Fprintf(w, "aviso, página %d: %s\n", page.Number, warning)
-		}
+	if len(d.review) > 0 {
+		_, _ = fmt.Fprintf(d.dst, "Revisão visual recomendada nas páginas %v.\n", d.review)
 	}
-	if len(required) > 0 {
-		_, _ = fmt.Fprintf(w, "OCR necessário nas páginas %v.\n", required)
+	if len(d.partial) != 0 {
+		err := fmt.Errorf("%w nas páginas %v", errPartialExtraction, d.partial)
+		if requireComplete {
+			return err
+		}
+		_, _ = fmt.Fprintln(d.dst, err)
+		return nil
 	}
-	if len(review) > 0 {
-		_, _ = fmt.Fprintf(w, "Revisão visual recomendada nas páginas %v.\n", review)
-	}
-	return partial
+	_, _ = fmt.Fprintf(d.dst, "Extração concluída: %d página(s), %d bytes de Markdown.\n", selected, markdownBytes)
+	return nil
 }
 
 func readPasswordFile(path string) (string, error) {
@@ -238,38 +288,59 @@ func readPasswordFile(path string) (string, error) {
 	return string(b), nil
 }
 
-func selectPages(spec string, pages []pdfextract.Page) (map[int]bool, error) {
+type pageRange struct {
+	start, end int
+	label      string
+}
+
+type pageSelection struct {
+	ranges []pageRange
+	next   int
+}
+
+func parsePageSelection(spec string) (pageSelection, error) {
+	var selection pageSelection
 	if strings.TrimSpace(spec) == "" {
-		return nil, nil
+		return selection, nil
 	}
-	maxPage := 0
-	for _, page := range pages {
-		maxPage = max(maxPage, page.Number)
-	}
-	selected := make(map[int]bool)
 	for _, raw := range strings.Split(spec, ",") {
 		part := strings.TrimSpace(raw)
-		ends := strings.Split(part, "-")
-		if len(ends) > 2 {
-			return nil, fmt.Errorf("intervalo de página inválido %q", raw)
-		}
-		start, err := strconv.Atoi(strings.TrimSpace(ends[0]))
+		first, last, isRange := strings.Cut(part, "-")
+		start, err := strconv.Atoi(strings.TrimSpace(first))
 		if err != nil {
-			return nil, fmt.Errorf("página inválida %q", raw)
+			return pageSelection{}, fmt.Errorf("página inválida %q", raw)
 		}
 		end := start
-		if len(ends) == 2 {
-			end, err = strconv.Atoi(strings.TrimSpace(ends[1]))
+		if isRange {
+			end, err = strconv.Atoi(strings.TrimSpace(last))
 			if err != nil {
-				return nil, fmt.Errorf("intervalo de página inválido %q", raw)
+				return pageSelection{}, fmt.Errorf("intervalo de página inválido %q", raw)
 			}
 		}
-		if start < 1 || end < start || end > maxPage {
-			return nil, fmt.Errorf("intervalo %q fora do documento (1-%d)", raw, maxPage)
+		if start < 1 || end < start {
+			return pageSelection{}, fmt.Errorf("intervalo de página inválido %q", raw)
 		}
-		for page := start; page <= end; page++ {
-			selected[page] = true
+		selection.ranges = append(selection.ranges, pageRange{start: start, end: end, label: raw})
+	}
+	slices.SortStableFunc(selection.ranges, func(a, b pageRange) int { return a.start - b.start })
+	return selection, nil
+}
+
+func (s *pageSelection) includes(page int) bool {
+	if len(s.ranges) == 0 {
+		return true
+	}
+	for s.next < len(s.ranges) && s.ranges[s.next].end < page {
+		s.next++
+	}
+	return s.next < len(s.ranges) && s.ranges[s.next].start <= page
+}
+
+func (s pageSelection) validate(lastPage int) error {
+	for _, interval := range s.ranges {
+		if interval.end > lastPage {
+			return fmt.Errorf("intervalo %q fora do documento (1-%d)", interval.label, lastPage)
 		}
 	}
-	return selected, nil
+	return nil
 }

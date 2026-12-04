@@ -23,6 +23,82 @@ type Options struct {
 	Tables      bool
 }
 
+// LayoutStats contains the document-wide measurements needed to lay out one
+// page. It intentionally retains only font-size weights and compact running
+// header/footer observations, never the page spans or blocks themselves.
+type LayoutStats struct {
+	Body          float64
+	HeadingSizes  []float64
+	RepeatedLines map[string]bool
+}
+
+// Stats accumulates layout measurements while pages are processed one at a
+// time. Call Finalize after the last page, then pass its result to BuildPage.
+type Stats struct {
+	weights map[int]int
+	sizes   map[int]float64
+}
+
+func NewStats() *Stats {
+	return &Stats{weights: make(map[int]int), sizes: make(map[int]float64)}
+}
+
+// Add summarizes the font sizes used by one page.
+func (s *Stats) Add(page *document.Page) {
+	for _, span := range page.Spans {
+		if !(math.Abs(span.Angle) <= .5) || !(span.FontSize >= 0) || strings.TrimSpace(span.Text) == "" {
+			continue
+		}
+		key := int(math.Round(span.FontSize * 2))
+		if previous, ok := s.sizes[key]; !ok || span.FontSize > previous {
+			s.sizes[key] = span.FontSize
+		}
+		if span.FontSize > 0 && span.FontSize < 200 {
+			s.weights[key] += utf8.RuneCountInString(span.Text)
+		}
+	}
+}
+
+// Finalize computes the body and heading measurements for page layout.
+func (s *Stats) Finalize() LayoutStats {
+	body := dominantFontSize(s.weights)
+	headings := make([]float64, 0, len(s.sizes))
+	for key, size := range s.sizes {
+		if size >= body*1.15 {
+			headings = append(headings, float64(key)/2)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.Float64Slice(headings)))
+	return LayoutStats{Body: body, HeadingSizes: headings}
+}
+
+// RunningStats counts each candidate header/footer key once per page.
+type RunningStats struct {
+	body   float64
+	pages  int
+	counts map[string]int
+}
+
+func NewRunningStats(body float64) *RunningStats {
+	return &RunningStats{body: body, counts: make(map[string]int)}
+}
+
+func (s *RunningStats) Add(page *document.Page, opts Options) {
+	s.pages++
+	rows, _ := opts.orientedRows(page.Spans, nil)
+	countRunningLines(s.counts, *page, rows, s.body)
+}
+
+func (s *RunningStats) Finalize() map[string]bool {
+	return repeatedRunningLines(s.counts, s.pages)
+}
+
+// BuildPage applies the prepared document layout measurements to one page.
+func BuildPage(page *document.Page, opts Options, stats LayoutStats) {
+	rows, rotated := opts.orientedRows(page.Spans, nil)
+	opts.buildPage(page, rows, rotated, stats.Body, stats.HeadingSizes, stats.RepeatedLines)
+}
+
 type line struct {
 	spans    []spanRef
 	text     string
@@ -186,6 +262,10 @@ func bodySize(doc *document.Document) float64 {
 			}
 		}
 	}
+	return dominantFontSize(weights)
+}
+
+func dominantFontSize(weights map[int]int) float64 {
 	best, n := 24, 0
 	for k, v := range weights {
 		if v > n || (v == n && k < best) {
@@ -514,24 +594,29 @@ func runningKey(p document.Page, l *line, body float64) string {
 func findRunning(doc *document.Document, all [][]row, body float64) map[string]bool {
 	counts := make(map[string]int)
 	for i, rows := range all {
-		seen := make(map[string]bool)
-		for _, r := range rows {
-			for _, l := range r.lines {
-				k := runningKey(doc.Pages[i], l, body)
-				if k != "" {
-					seen[k] = true
-				}
+		countRunningLines(counts, doc.Pages[i], rows, body)
+	}
+	return repeatedRunningLines(counts, len(doc.Pages))
+}
+
+func countRunningLines(counts map[string]int, page document.Page, rows []row, body float64) {
+	seen := make(map[string]bool)
+	for _, r := range rows {
+		for _, l := range r.lines {
+			if key := runningKey(page, l, body); key != "" && !seen[key] {
+				seen[key] = true
+				counts[key]++
 			}
 		}
-		for k := range seen {
-			counts[k]++
-		}
 	}
+}
+
+func repeatedRunningLines(counts map[string]int, pages int) map[string]bool {
 	out := make(map[string]bool)
-	threshold := max(2, int(math.Ceil(float64(len(doc.Pages))*.6)))
-	for k, n := range counts {
-		if n >= threshold {
-			out[k] = true
+	threshold := max(2, int(math.Ceil(float64(pages)*.6)))
+	for key, count := range counts {
+		if count >= threshold {
+			out[key] = true
 		}
 	}
 	return out

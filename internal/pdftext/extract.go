@@ -91,74 +91,100 @@ func ExtractNativeWithExporter(
 	out := make([]document.Page, 0, len(pages))
 	var scratch []document.Span
 	for i, page := range pages {
-		box := page.CropBox
-		unit := 1.0
-		rawUnit, err := doc.Resolve(page.Dict["UserUnit"])
+		native, err := extractNativePage(doc, page, exporter, scratch)
 		if err != nil {
 			return nil, err
 		}
-		if rawUnit != nil {
-			n, ok := rawUnit.(float64)
-			if !ok || n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) {
-				return nil, fmt.Errorf("page %d: invalid UserUnit", page.Number)
-			}
-			unit = n
-		}
-		w, h := (box[2]-box[0])*unit, (box[3]-box[1])*unit
-		rotation := ((page.Rotate % 360) + 360) % 360
-		if rotation%90 != 0 {
-			return nil, fmt.Errorf(
-				"page %d: unsupported page rotation %d",
-				page.Number,
-				page.Rotate,
-			)
-		}
-		if rotation == 90 || rotation == 270 {
-			w, h = h, w
-		}
-		e := &extractor{
-			doc:           doc,
-			page:          page,
-			imageExporter: exporter,
-			out: document.Page{
-				Number:     page.Number,
-				Width:      w,
-				Height:     h,
-				Rotation:   rotation,
-				Pagination: "pdf",
-				Spans:      scratch[:0],
-				Blocks:     []document.Block{},
-			},
-			fontCache:   make(map[string]*font),
-			activeForms: make(map[*pdfraw.Stream]bool),
-			warnings:    make(map[string]bool),
-			unit:        unit,
-		}
-		e.state = textState{ctm: _identity, tm: _identity, lm: _identity, hScale: 1}
-		data, err := e.contents(page.Contents, 0)
-		if err != nil {
-			return nil, fmt.Errorf("page %d: %w", page.Number, err)
-		}
-		if err := e.run(data, page.Resources, 0); err != nil {
-			return nil, fmt.Errorf("page %d: %w", page.Number, err)
-		}
-		e.out.BlankNative = !e.hasPaint && len(e.out.Spans) == 0 && page.Dict["Annots"] == nil
-		e.out.UnmappedText = e.out.UnmappedText || e.unmappedCount > 0
-		e.out.HasGraphics = e.out.HasGraphics || len(e.out.Images) > 0
-		if page.Dict["Annots"] != nil && len(e.out.Spans) == 0 {
-			e.out.Partial = true
-			e.warn("page annotations or unsupported annotation content require review")
-		}
-		if len(e.marks) > 0 {
-			e.warn("unclosed marked-content sequences; available text was kept")
-		}
-		if len(e.out.Spans) == 0 && !e.out.BlankNative {
-			e.warn("page has no recoverable native text")
-		}
-		e.out.Spans, scratch = finishPageSpans(e.out.Spans, i+1 < len(pages))
-		out = append(out, e.out)
+		native.Spans, scratch = finishPageSpans(native.Spans, i+1 < len(pages))
+		out = append(out, native)
 	}
 	return out, nil
+}
+
+// ExtractNativePage extracts one page and returns a bounded, reusable work
+// buffer. The returned page owns its spans. The buffer holds no text references.
+func ExtractNativePage(
+	doc *pdfraw.Document, page pdfraw.Page, exporter ImageExporter, scratch []document.Span,
+) (document.Page, []document.Span, error) {
+	native, err := extractNativePage(doc, page, exporter, scratch)
+	if err != nil {
+		return document.Page{}, nil, err
+	}
+	native.Spans, scratch = finishPageSpans(native.Spans, true)
+	if scratch != nil {
+		clear(scratch[:len(native.Spans)])
+	}
+	return native, scratch, nil
+}
+
+func extractNativePage(
+	doc *pdfraw.Document, page pdfraw.Page, exporter ImageExporter, scratch []document.Span,
+) (document.Page, error) {
+	box := page.CropBox
+	unit := 1.0
+	rawUnit, err := doc.Resolve(page.Dict["UserUnit"])
+	if err != nil {
+		return document.Page{}, err
+	}
+	if rawUnit != nil {
+		n, ok := rawUnit.(float64)
+		if !ok || n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+			return document.Page{}, fmt.Errorf("page %d: invalid UserUnit", page.Number)
+		}
+		unit = n
+	}
+	w, h := (box[2]-box[0])*unit, (box[3]-box[1])*unit
+	rotation := ((page.Rotate % 360) + 360) % 360
+	if rotation%90 != 0 {
+		return document.Page{}, fmt.Errorf(
+			"page %d: unsupported page rotation %d",
+			page.Number,
+			page.Rotate,
+		)
+	}
+	if rotation == 90 || rotation == 270 {
+		w, h = h, w
+	}
+	e := &extractor{
+		doc:           doc,
+		page:          page,
+		imageExporter: exporter,
+		out: document.Page{
+			Number:     page.Number,
+			Width:      w,
+			Height:     h,
+			Rotation:   rotation,
+			Pagination: "pdf",
+			Spans:      scratch[:0],
+			Blocks:     []document.Block{},
+		},
+		fontCache:   make(map[string]*font),
+		activeForms: make(map[*pdfraw.Stream]bool),
+		warnings:    make(map[string]bool),
+		unit:        unit,
+	}
+	e.state = textState{ctm: _identity, tm: _identity, lm: _identity, hScale: 1}
+	data, err := e.contents(page.Contents, 0)
+	if err != nil {
+		return document.Page{}, fmt.Errorf("page %d: %w", page.Number, err)
+	}
+	if err := e.run(data, page.Resources, 0); err != nil {
+		return document.Page{}, fmt.Errorf("page %d: %w", page.Number, err)
+	}
+	e.out.BlankNative = !e.hasPaint && len(e.out.Spans) == 0 && page.Dict["Annots"] == nil
+	e.out.UnmappedText = e.out.UnmappedText || e.unmappedCount > 0
+	e.out.HasGraphics = e.out.HasGraphics || len(e.out.Images) > 0
+	if page.Dict["Annots"] != nil && len(e.out.Spans) == 0 {
+		e.out.Partial = true
+		e.warn("page annotations or unsupported annotation content require review")
+	}
+	if len(e.marks) > 0 {
+		e.warn("unclosed marked-content sequences; available text was kept")
+	}
+	if len(e.out.Spans) == 0 && !e.out.BlankNative {
+		e.warn("page has no recoverable native text")
+	}
+	return e.out, nil
 }
 
 // finishPageSpans separates a page's public spans from the work buffer for

@@ -222,3 +222,17 @@ func spanRefs(spans []document.Span) []spanRef {
 	}
 	return refs
 }
+func TestStreamingHeadingSizesUseMaximumBeforeRounding(t *testing.T) {
+	doc := document.Document{Pages: []document.Page{
+		{Spans: []document.Span{{FontSize: 10, Text: "body text"}, {FontSize: 11.45, Text: "a"}}},
+		{Spans: []document.Span{{FontSize: 11.53, Text: "b"}}},
+	}}
+	stats := NewStats()
+	for i := range doc.Pages {
+		stats.Add(&doc.Pages[i])
+	}
+	got := stats.Finalize()
+	if got.Body != 10 || len(got.HeadingSizes) != 1 || got.HeadingSizes[0] != 11.5 {
+		t.Fatalf("unexpected document typography: %+v", got)
+	}
+}

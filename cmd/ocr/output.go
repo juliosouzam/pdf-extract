@@ -4,48 +4,120 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	pdfextract "github.com/juliosouzam/pdf-extract"
-	"github.com/juliosouzam/pdf-extract/internal/document"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	pdfextract "github.com/juliosouzam/pdf-extract"
 )
 
 const maxAssetBytes = 512 << 20
 
-func exportJSON(path string, doc *pdfextract.Document) error {
-	assetDir := imageDirectory(path)
-	assetMap := make(map[string]string)
-	for i := range doc.Pages {
-		for j := range doc.Pages[i].Images {
-			image := &doc.Pages[i].Images[j]
-			if image.Error != "" {
-				continue
+// stagedOutput uses a temporary file alongside the destination so publication
+// can rename it atomically after the complete extraction succeeds.
+type stagedOutput struct {
+	destination string
+	temporary   string
+	file        *os.File
+	buffer      *bufio.Writer
+}
+
+func stageOutput(path string) (*stagedOutput, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, ".ocr-extract-*")
+	if err != nil {
+		return nil, err
+	}
+	return &stagedOutput{
+		destination: path,
+		temporary:   f.Name(),
+		file:        f,
+		buffer:      bufio.NewWriterSize(f, 64<<10),
+	}, nil
+}
+
+func (s *stagedOutput) Write(p []byte) (int, error) {
+	return s.buffer.Write(p)
+}
+
+func (s *stagedOutput) seal() error {
+	err := errors.Join(s.buffer.Flush(), s.file.Close())
+	s.file = nil
+	s.buffer = nil
+	if err != nil {
+		return err
+	}
+	return os.Chmod(s.temporary, 0644)
+}
+
+func (s *stagedOutput) discard() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	if s.temporary != "" {
+		_ = os.Remove(s.temporary)
+		s.temporary = ""
+	}
+}
+
+func publishOutputs(outputs ...*stagedOutput) error {
+	for _, out := range outputs {
+		if out != nil {
+			if err := out.seal(); err != nil {
+				return fmt.Errorf("salvar %s: %w", out.destination, err)
 			}
-			rel, err := exportImage(assetDir, image, assetMap)
-			if err != nil {
-				var readErr *imageReadError
-				if !errors.As(err, &readErr) {
-					return fmt.Errorf("exportar imagem %s: %w", image.ID, err)
-				}
-				image.Error = readErr.Error()
-				doc.Pages[i].Metadata.Partial = true
-				doc.Pages[i].Metadata.Warnings = append(doc.Pages[i].Metadata.Warnings,
-					fmt.Sprintf("imagem %s: %v", image.ID, readErr))
-				continue
-			}
-			image.Path = filepath.ToSlash(filepath.Join(filepath.Base(assetDir), rel))
 		}
 	}
-	return atomicWriteStream(path, func(w io.Writer) error {
-		if err := document.WriteIndentedJSON(w, doc); err != nil {
-			return fmt.Errorf("serializar JSON: %w", err)
+	for _, out := range outputs {
+		if out != nil {
+			if err := os.Rename(out.temporary, out.destination); err != nil {
+				return fmt.Errorf("publicar %s: %w", out.destination, err)
+			}
+			out.temporary = ""
 		}
-		return nil
-	})
+	}
+	return nil
+}
+
+type layoutWriter struct {
+	encoder *jsontext.Encoder
+}
+
+func newLayoutWriter(w io.Writer, info pdfextract.StreamInfo) (*layoutWriter, error) {
+	e := jsontext.NewEncoder(w, json.DefaultOptionsV1(), jsontext.Multiline(true), jsontext.WithIndent("  "))
+	for _, token := range []jsontext.Token{
+		jsontext.BeginObject,
+		jsontext.String("source"), jsontext.String(info.Source),
+		jsontext.String("format"), jsontext.String(info.Format),
+		jsontext.String("format_version"), jsontext.String(info.FormatVersion),
+		jsontext.String("pages"), jsontext.BeginArray,
+	} {
+		if err := e.WriteToken(token); err != nil {
+			return nil, err
+		}
+	}
+	return &layoutWriter{encoder: e}, nil
+}
+
+func (w *layoutWriter) writePage(page pdfextract.Page) error {
+	return jsonv2.MarshalEncode(w.encoder, page)
+}
+
+func (w *layoutWriter) finish() error {
+	if err := w.encoder.WriteToken(jsontext.EndArray); err != nil {
+		return err
+	}
+	return w.encoder.WriteToken(jsontext.EndObject)
 }
 
 func ensureAssetDir(path string) error {
@@ -140,6 +212,29 @@ func exportImage(dir string, img *pdfextract.Image, known map[string]string) (st
 	return name, nil
 }
 
+func exportPageImages(assetDir string, page *pdfextract.Page, known map[string]string) error {
+	for i := range page.Images {
+		image := &page.Images[i]
+		if image.Error != "" {
+			continue
+		}
+		rel, err := exportImage(assetDir, image, known)
+		if err != nil {
+			var readErr *imageReadError
+			if !errors.As(err, &readErr) {
+				return fmt.Errorf("exportar imagem %s: %w", image.ID, err)
+			}
+			image.Error = readErr.Error()
+			page.Metadata.Partial = true
+			page.Metadata.Warnings = append(page.Metadata.Warnings,
+				fmt.Sprintf("imagem %s: %v", image.ID, readErr))
+			continue
+		}
+		image.Path = filepath.ToSlash(filepath.Join(filepath.Base(assetDir), rel))
+	}
+	return nil
+}
+
 func verifyExistingAsset(path, digest string, n int64) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -185,7 +280,7 @@ func protectAssetDirectory(layout string, targets ...string) error {
 		return err
 	}
 	for _, target := range targets {
-		if target == "" || target == "-" {
+		if target == "" {
 			continue
 		}
 		absolute, err := resolvedPath(target)
@@ -194,6 +289,35 @@ func protectAssetDirectory(layout string, targets ...string) error {
 		}
 		if absolute == root || strings.HasPrefix(absolute, root+string(filepath.Separator)) {
 			return fmt.Errorf("saída %q não pode ficar dentro do diretório de imagens", target)
+		}
+	}
+	return nil
+}
+
+// protectStdin rejects a redirected regular file when a CLI destination refers
+// to the same file. Pipes and terminals have no stable file identity.
+func protectStdin(stdin io.Reader, targets ...string) error {
+	f, ok := stdin.(*os.File)
+	if !ok {
+		return nil
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		other, err := os.Stat(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if os.SameFile(info, other) {
+			return fmt.Errorf("entrada stdin e saída referem-se ao mesmo arquivo: %s", target)
 		}
 	}
 	return nil
@@ -244,39 +368,11 @@ func extension(mediaType string) string {
 	}
 }
 
-func atomicWrite(path string, data []byte) error {
-	return atomicWriteStream(path, func(w io.Writer) error {
-		_, err := w.Write(data)
-		return err
-	})
-}
-
-func atomicWriteStream(path string, write func(io.Writer) error) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".ocr-extract-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	buffered := bufio.NewWriterSize(tmp, 64<<10)
-	writeErr := write(buffered)
-	flushErr := buffered.Flush()
-	closeErr := tmp.Close()
-	if err := errors.Join(writeErr, flushErr, closeErr); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
-}
-
 func distinctPaths(input, output, layout, passwordFile string) error {
-	paths := []string{input}
+	paths := make([]string, 0, 4)
+	if input != "" && input != "-" {
+		paths = append(paths, input)
+	}
 	if passwordFile != "" {
 		paths = append(paths, passwordFile)
 	}

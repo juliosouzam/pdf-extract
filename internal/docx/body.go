@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -30,8 +31,7 @@ type bodyReader struct {
 	main              string
 	links             map[string]relationship
 	limit, mediaLimit int64
-	doc               *document.Document
-	page              *document.Page
+	page              document.Page
 
 	paragraph                                  strings.Builder
 	ids                                        []string
@@ -52,11 +52,16 @@ type bodyReader struct {
 	sectionTitle                                 bool
 	sectionType                                  string
 	sections                                     []sectionInfo
-	notes                                        map[int][]noteRef
+
+	emit         func(document.Page, []noteRef) error
+	pageNotes    []noteRef
+	emitErr      error
+	indexOnly    bool
+	skipSections bool
 }
 
 func (b *bodyReader) warn(reason string) {
-	if b.page == nil {
+	if b.indexOnly {
 		return
 	}
 	if b.seen == nil {
@@ -81,20 +86,20 @@ func (b *bodyReader) appendText(value, source string) error {
 		return errors.New("DOCX output exceeds text limit")
 	}
 	b.limit -= int64(len(value))
+	b.pageHasData = true
+	b.lastBreak = ""
+	if b.indexOnly {
+		return nil
+	}
 	b.order++
 	id := "body-" + strconv.Itoa(b.order)
 	b.ids = append(b.ids, id)
 	b.page.Spans = append(b.page.Spans, document.Span{ID: id, Text: value, Source: source, Order: b.order, MCID: -1})
 	b.paragraph.WriteString(value)
-	b.pageHasData = true
-	b.lastBreak = ""
 	return nil
 }
 
 func (b *bodyReader) flushParagraph() {
-	if b.page == nil {
-		return
-	}
 	if text := strings.TrimSpace(b.paragraph.String()); text != "" {
 		b.page.Blocks = append(b.page.Blocks, document.Block{Type: "paragraph", Method: "ooxml", Text: text, SpanIDs: append([]string(nil), b.ids...)})
 	}
@@ -118,12 +123,19 @@ func (b *bodyReader) endParagraph() {
 	}
 }
 
+func (b *bodyReader) emitPage() {
+	if b.page.Number != 0 && b.emit != nil && b.emitErr == nil {
+		b.emitErr = b.emit(b.page, b.pageNotes)
+		b.pageNotes = nil
+	}
+}
+
 func (b *bodyReader) newPage() {
-	b.doc.Pages = append(b.doc.Pages, document.Page{Number: len(b.doc.Pages) + 1, Pagination: "docx_breaks"})
-	b.page = &b.doc.Pages[len(b.doc.Pages)-1]
+	b.emitPage()
+	b.page = document.Page{Number: b.page.Number + 1, Pagination: "docx_breaks"}
 	b.pageHasData = false
 	b.lastBreak = ""
-	b.seen = make(map[string]bool)
+	b.seen = nil
 }
 
 func (b *bodyReader) requestBreak(reason string) {
@@ -211,7 +223,9 @@ func (b *bodyReader) finishSection() {
 	if b.sectionStart == 0 {
 		b.sectionStart = b.page.Number
 	}
-	b.sections = append(b.sections, sectionInfo{First: b.sectionStart, Last: b.page.Number, HeaderRefs: b.sectionHeaders, FooterRefs: b.sectionFooters, TitlePage: b.sectionTitle, PageStart: b.sectionPageStart})
+	if !b.skipSections {
+		b.sections = append(b.sections, sectionInfo{First: b.sectionStart, Last: b.page.Number, HeaderRefs: b.sectionHeaders, FooterRefs: b.sectionFooters, TitlePage: b.sectionTitle, PageStart: b.sectionPageStart})
+	}
 	b.sectionHeaders = nil
 	b.sectionFooters = nil
 	b.sectionTitle = false
@@ -268,13 +282,16 @@ func (b *bodyReader) parseSection(e xml.StartElement) {
 }
 
 func (b *bodyReader) addImage(ref drawingRef) {
+	b.pageHasData = true
+	b.lastBreak = ""
+	if b.indexOnly {
+		return
+	}
 	file := b.parts[b.targetFor(ref.id)]
 	id := fmt.Sprintf("page-%d-image-%d", b.page.Number, len(b.page.Images)+1)
 	image := makeMedia(id, file, ref.transform, b.mediaLimit)
 	b.page.Images = append(b.page.Images, image)
 	b.page.HasGraphics = true
-	b.pageHasData = true
-	b.lastBreak = ""
 	if image.Error != "" {
 		b.page.Partial = true
 		b.page.GeometryIncomplete = true
@@ -293,26 +310,27 @@ func (b *bodyReader) targetFor(id string) string {
 	return target
 }
 
-func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int][]noteRef, error) {
-	b.doc = &document.Document{FormatVersion: "docx-flow/2"}
-	b.notes = make(map[int][]noteRef)
+func (b *bodyReader) read(src io.Reader) error {
 	b.sectionStart = 1
 	b.newPage()
 	foundBody := false
-	for tok, err := range tokens(data) {
+	for tok, err := range readTokens(src) {
+		if b.emitErr != nil {
+			return b.emitErr
+		}
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		switch e := tok.(type) {
 		case xml.StartElement:
 			b.depth++
 			word := e.Name.Space == _word || e.Name.Space == _strictWord
 			if b.depth == 1 && (!word || e.Name.Local != "document") {
-				return nil, nil, nil, errors.New("unexpected WordprocessingML document root")
+				return errors.New("unexpected WordprocessingML document root")
 			}
 			if word && e.Name.Local == "body" && b.depth == 2 {
 				if foundBody {
-					return nil, nil, nil, errors.New("duplicate DOCX body")
+					return errors.New("duplicate DOCX body")
 				}
 				b.bodyDepth = b.depth
 				foundBody = true
@@ -324,7 +342,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 				switch e.Name.Local {
 				case "p":
 					if b.paraDepth != 0 {
-						return nil, nil, nil, errors.New("nested DOCX paragraphs")
+						return errors.New("nested DOCX paragraphs")
 					}
 					b.paraDepth = b.depth
 				case "pPr":
@@ -363,7 +381,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 							v = "\u00ad"
 						}
 						if err := b.appendText(v, "ooxml"); err != nil {
-							return nil, nil, nil, err
+							return err
 						}
 					}
 				case "br":
@@ -373,7 +391,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 						}
 					} else if b.paraDepth != 0 && !b.hidden {
 						if err := b.appendText("\n", "ooxml"); err != nil {
-							return nil, nil, nil, err
+							return err
 						}
 					}
 				case "lastRenderedPageBreak":
@@ -381,7 +399,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 						b.requestBreak("lastRenderedPageBreak")
 					}
 				case "footnoteReference", "endnoteReference":
-					if b.hidden {
+					if b.hidden || b.indexOnly {
 						continue
 					}
 					id := wordAttr(e, "id")
@@ -390,7 +408,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 						if e.Name.Local == "endnoteReference" {
 							kind = "endnote"
 						}
-						b.notes[b.page.Number] = append(b.notes[b.page.Number], noteRef{Kind: kind, ID: id})
+						b.pageNotes = append(b.pageNotes, noteRef{Kind: kind, ID: id})
 					}
 				case "sectPr":
 					b.parseSection(e)
@@ -436,7 +454,7 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 		case xml.CharData:
 			if b.textDepth == b.depth && b.skipDepth == 0 && !b.hidden {
 				if err := b.appendText(string(e), "ooxml"); err != nil {
-					return nil, nil, nil, err
+					return err
 				}
 			}
 		case xml.EndElement:
@@ -473,20 +491,12 @@ func (b *bodyReader) read(data []byte) ([]document.Page, []sectionInfo, map[int]
 		}
 	}
 	if !foundBody {
-		return nil, nil, nil, errors.New("missing DOCX body")
+		return errors.New("missing DOCX body")
 	}
 	b.endParagraph()
 	if b.sectionStart != 0 {
 		b.finishSection()
 	}
-	for i := range b.doc.Pages {
-		p := &b.doc.Pages[i]
-		p.Number = i + 1
-		p.BlankNative = len(p.Blocks) == 0 && len(p.Images) == 0 && !p.Partial
-		p.Pagination = "docx_breaks"
-	}
-	if len(b.doc.Pages) == 1 && len(b.sections) == 1 {
-		b.doc.Pages[0].Pagination = "docx_logical"
-	}
-	return b.doc.Pages, b.sections, b.notes, nil
+	b.emitPage()
+	return b.emitErr
 }

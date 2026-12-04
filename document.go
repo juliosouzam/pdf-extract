@@ -1,6 +1,6 @@
-// Package pdfextract loads a native document into ordered pages. Loading takes a
-// bounded snapshot of the source. Image readers remain usable after the input
-// file is closed, renamed or removed.
+// Package pdfextract loads native documents into ordered pages. Load takes a
+// bounded snapshot and keeps images readable after source removal. LoadStream
+// reads pages from an open file and scopes image access to the current page.
 package pdfextract
 
 import (

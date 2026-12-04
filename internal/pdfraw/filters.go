@@ -9,23 +9,49 @@ import (
 	"io"
 )
 
-// RemainingDecodedBytes is the budget left after the document's cached streams.
+// RemainingDecodedBytes is the budget left after decoding document streams.
 func (d *Document) RemainingDecodedBytes() int64 {
 	return d.opts.MaxDecodedBytes - d.decodedBytes
 }
 
-// Decode applies the stream's filters in their declared order. Cached output
-// counts toward MaxDecodedBytes, limiting total retained decompressed data.
-// The returned bytes are a read-only view of that cache. Copy before modifying.
+// ResetPageCache releases resolved objects and decoded bytes for a file-backed
+// page. Expansion charges and the authenticated encryption dictionary persist.
+func (d *Document) ResetPageCache() {
+	if d.source == nil {
+		return
+	}
+	ref, encrypted := d.trailer["Encrypt"].(Ref)
+	encryption := d.objects[ref]
+	clear(d.objects)
+	if encrypted && encryption != nil {
+		d.objects[ref] = encryption
+	}
+	clear(d.decoded)
+	clear(d.objectStreams)
+}
+
+// Decode applies the stream's filters in order. Replaying a file-backed stream
+// uses the charge from its first decoding. The returned bytes are read-only.
 func (d *Document) Decode(st *Stream) ([]byte, error) {
+	if st == nil {
+		return nil, errors.New("nil PDF stream")
+	}
 	if data, ok := d.decoded[st]; ok {
 		return data, nil
 	}
-	data, err := d.decode(st, false)
+	var previous int64
+	if st.load != nil {
+		previous = d.decodedSizes[st.offset]
+	}
+	data, err := d.decode(st, false, previous)
 	if err != nil {
 		return nil, err
 	}
-	d.decodedBytes += int64(len(data))
+	size := int64(len(data))
+	if st.load != nil {
+		d.decodedSizes[st.offset] = size
+	}
+	d.decodedBytes += size - previous
 	d.decoded[st] = data
 	return data, nil
 }
@@ -51,7 +77,7 @@ func (d *Document) DecodeImageData(st *Stream) ([]byte, bool, error) {
 		name := AsName(final)
 		terminalJPEG = name == "DCTDecode" || name == "DCT"
 	}
-	data, err := d.decode(st, terminalJPEG)
+	data, err := d.decode(st, terminalJPEG, 0)
 	return data, terminalJPEG, err
 }
 
@@ -72,7 +98,7 @@ func (d *Document) streamFilters(value Value) (Array, error) {
 	}
 }
 
-func (d *Document) decode(st *Stream, terminalJPEG bool) ([]byte, error) {
+func (d *Document) decode(st *Stream, terminalJPEG bool, previous int64) ([]byte, error) {
 	if st == nil {
 		return nil, errors.New("nil PDF stream")
 	}
@@ -99,7 +125,10 @@ func (d *Document) decode(st *Stream, terminalJPEG bool) ([]byte, error) {
 	} else if param != nil {
 		params = Array{param}
 	}
-	data := st.Data
+	data, err := st.bytes()
+	if err != nil {
+		return nil, err
+	}
 	for i, f := range filters {
 		resolved, e := d.Resolve(f)
 		if e != nil {
@@ -155,7 +184,7 @@ func (d *Document) decode(st *Stream, terminalJPEG bool) ([]byte, error) {
 			return nil, fmt.Errorf("%w: decoded stream", ErrLimit)
 		}
 	}
-	if int64(len(data)) > d.RemainingDecodedBytes() {
+	if int64(len(data)) > d.RemainingDecodedBytes()+previous {
 		return nil, fmt.Errorf(
 			"%w: total decoded streams exceed %d bytes",
 			ErrLimit,

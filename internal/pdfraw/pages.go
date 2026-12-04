@@ -13,24 +13,41 @@ type pageAttributes struct {
 	resources         Dict
 }
 
-// Pages traverses the catalog's page tree in /Kids order. Resource dictionaries,
-// boxes and rotation are inherited per ISO 32000-1. Resource and content
-// objects are read-only views of the document.
+// Pages traverses the catalog's page tree in /Kids order and returns the page
+// descriptors. Use WalkPages when the caller must avoid retaining every leaf.
 func (d *Document) Pages() ([]Page, error) {
-	v, err := d.Resolve(d.trailer["Root"])
+	pages := make([]Page, 0)
+	err := d.WalkPages(func(page Page) error {
+		pages = append(pages, page)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return pages, nil
+}
+
+// WalkPages visits the effective page descriptors in source /Kids order. The
+// callback owns each Page only for the duration of the call. The page tree is
+// traversed once and leaf descriptors are not accumulated by this method.
+func (d *Document) WalkPages(yield func(Page) error) error {
+	if yield == nil {
+		return errors.New("nil page callback")
+	}
+	v, err := d.Resolve(d.trailer["Root"])
+	if err != nil {
+		return err
+	}
 	catalog := AsDict(v)
 	if catalog == nil {
-		return nil, errors.New("PDF /Root is not a catalog dictionary")
+		return errors.New("PDF /Root is not a catalog dictionary")
 	}
 	if catalog["Pages"] == nil {
-		return nil, errors.New("PDF catalog has no /Pages tree")
+		return errors.New("PDF catalog has no /Pages tree")
 	}
-	pages := make([]Page, 0)
 	active := make(map[Ref]bool)
 	nodes := 0
+	pageNumber := 0
 	var walk func(Value, pageAttributes, int) error
 	walk = func(node Value, inherit pageAttributes, depth int) error {
 		if depth > _maxNesting {
@@ -121,30 +138,30 @@ func (d *Document) Pages() ([]Page, error) {
 			if crop[2] <= crop[0] || crop[3] <= crop[1] {
 				return errors.New("page /CropBox does not intersect /MediaBox")
 			}
-			pages = append(
-				pages,
-				Page{
-					Number:    len(pages) + 1,
-					Dict:      dict,
-					Resources: inherit.resources,
-					MediaBox:  inherit.media,
-					CropBox:   crop,
-					Rotate:    inherit.rotate,
-					Contents:  dict["Contents"],
-				},
-			)
+			pageNumber++
+			if err := yield(Page{
+				Number:    pageNumber,
+				Dict:      dict,
+				Resources: inherit.resources,
+				MediaBox:  inherit.media,
+				CropBox:   crop,
+				Rotate:    inherit.rotate,
+				Contents:  dict["Contents"],
+			}); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("invalid page-tree node /Type /%s", AsName(dict["Type"]))
 		}
 		return nil
 	}
 	if err := walk(catalog["Pages"], pageAttributes{}, 0); err != nil {
-		return nil, err
+		return err
 	}
-	if len(pages) == 0 {
-		return nil, errors.New("PDF contains no pages")
+	if pageNumber == 0 {
+		return errors.New("PDF contains no pages")
 	}
-	return pages, nil
+	return nil
 }
 
 func (d *Document) box(raw Value) ([4]float64, error) {

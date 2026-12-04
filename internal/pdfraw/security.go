@@ -21,6 +21,7 @@ var _passwordPadding = [32]byte{
 type pdfSecurity struct {
 	key       [md5.Size]byte
 	remaining int64 // Encoded payloads of distinct objects cannot exceed the input.
+	charged   map[Ref]bool
 }
 
 func (d *Document) configureSecurity(password string) error {
@@ -76,7 +77,10 @@ func (d *Document) configureSecurity(password string) error {
 			return fmt.Errorf("%w: %w", ErrEncrypted, ErrPermissionDenied)
 		}
 	}
-	d.security = &pdfSecurity{key: key, remaining: int64(len(d.data))}
+	d.security = &pdfSecurity{key: key, remaining: int64(d.fileSize())}
+	if d.source != nil {
+		d.security.charged = make(map[Ref]bool)
+	}
 	return nil
 }
 
@@ -137,33 +141,64 @@ func (s *pdfSecurity) decryptIndirect(value Value, ref Ref) (Value, error) {
 	binary.LittleEndian.PutUint16(material[19:], uint16(ref.Gen))
 	key := md5.Sum(material[:])
 	remaining := s.remaining
-	decrypt := func(data []byte) ([]byte, error) {
-		if int64(len(data)) > remaining {
-			return nil, fmt.Errorf("%w: encrypted object payloads exceed input size", ErrLimit)
+	reserve := func(size int64) error {
+		if s.charged[ref] {
+			return nil
 		}
-		remaining -= int64(len(data))
+		if size > remaining {
+			return fmt.Errorf("%w: encrypted object payloads exceed input size", ErrLimit)
+		}
+		remaining -= size
+		return nil
+	}
+	decrypt := func(data []byte) ([]byte, error) {
+		if err := reserve(int64(len(data))); err != nil {
+			return nil, err
+		}
 		plain := bytes.Clone(data)
 		cipher, _ := rc4.NewCipher(key[:]) // Each string or stream resets the object cipher.
 		cipher.XORKeyStream(plain, plain)
 		return plain, nil
 	}
-	value, err := decryptPDFValue(value, decrypt)
+	lazy := func(stream *Stream) error {
+		if err := reserve(int64(stream.encodedSize)); err != nil {
+			return err
+		}
+		load := stream.load
+		stream.load = func() ([]byte, error) {
+			if fips140.Enforced() {
+				return nil, fmt.Errorf("%w: %w: RC4 is unavailable under strict FIPS enforcement", ErrEncrypted, ErrUnsupportedCipher)
+			}
+			data, err := load()
+			if err != nil {
+				return nil, err
+			}
+			cipher, _ := rc4.NewCipher(key[:])
+			cipher.XORKeyStream(data, data)
+			return data, nil
+		}
+		return nil
+	}
+	value, err := decryptPDFValue(value, decrypt, lazy)
 	if err == nil {
 		s.remaining = remaining
+		if s.charged != nil {
+			s.charged[ref] = true
+		}
 	}
 	return value, err
 }
 
 // References are left intact. Their targets use their own object keys.
 // Container depth is already bounded by the parser.
-func decryptPDFValue(value Value, decrypt func([]byte) ([]byte, error)) (Value, error) {
+func decryptPDFValue(value Value, decrypt func([]byte) ([]byte, error), lazy func(*Stream) error) (Value, error) {
 	var err error
 	switch v := value.(type) {
 	case []byte:
 		return decrypt(v)
 	case Array:
 		for i, item := range v {
-			if v[i], err = decryptPDFValue(item, decrypt); err != nil {
+			if v[i], err = decryptPDFValue(item, decrypt, lazy); err != nil {
 				return nil, err
 			}
 		}
@@ -173,13 +208,16 @@ func decryptPDFValue(value Value, decrypt func([]byte) ([]byte, error)) (Value, 
 			if k == "Contents" && isSignature {
 				continue // The digital signature byte string is stored in the clear.
 			}
-			if v[k], err = decryptPDFValue(item, decrypt); err != nil {
+			if v[k], err = decryptPDFValue(item, decrypt, lazy); err != nil {
 				return nil, err
 			}
 		}
 	case *Stream:
-		if _, err = decryptPDFValue(v.Dict, decrypt); err != nil {
+		if _, err = decryptPDFValue(v.Dict, decrypt, lazy); err != nil {
 			return nil, err
+		}
+		if v.load != nil {
+			return v, lazy(v)
 		}
 		if v.Data, err = decrypt(v.Data); err != nil {
 			return nil, err

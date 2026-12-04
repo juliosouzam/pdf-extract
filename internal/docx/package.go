@@ -35,15 +35,49 @@ func (r relationship) is(local string) bool {
 type parts map[string]*zip.File
 
 func Extract(src io.ReaderAt, size int64, name string, expandedLimit int64) (*document.Document, error) {
-	if err := checkDirectory(src, size); err != nil {
-		return nil, err
-	}
-	z, err := zip.NewReader(src, size)
+	p, main, links, err := openPackage(src, size, expandedLimit)
 	if err != nil {
 		return nil, err
 	}
+	data, err := p.read(main, _xmlLimit)
+	if err != nil {
+		return nil, err
+	}
+	b := bodyReader{parts: p, main: main, links: links, limit: min(expandedLimit, 32<<20), mediaLimit: min(expandedLimit, 128<<20)}
+	var pages []document.Page
+	notes := make(map[int][]noteRef)
+	b.emit = func(page document.Page, refs []noteRef) error {
+		pages = append(pages, page)
+		if len(refs) != 0 {
+			notes[page.Number] = refs
+		}
+		return nil
+	}
+	if err := b.read(bytes.NewReader(data)); err != nil {
+		return nil, fmt.Errorf("read %s: %w", main, err)
+	}
+	if len(pages) == 1 && len(b.sections) == 1 {
+		pages[0].Pagination = "docx_logical"
+	}
+	if err := augmentPages(p, main, links, pages, b.sections, notes, b.mediaLimit, b.limit); err != nil {
+		return nil, err
+	}
+	return &document.Document{Source: name, FormatVersion: "docx-flow/2", Pages: pages}, nil
+}
+
+func openPackage(src io.ReaderAt, size, expandedLimit int64) (parts, string, map[string]relationship, error) {
+	if src == nil {
+		return nil, "", nil, errors.New("nil DOCX source")
+	}
+	if err := checkDirectory(src, size); err != nil {
+		return nil, "", nil, err
+	}
+	z, err := zip.NewReader(src, size)
+	if err != nil {
+		return nil, "", nil, err
+	}
 	if expandedLimit <= 0 || len(z.File) > _maxEntries {
-		return nil, errors.New("DOCX package exceeds configured limits")
+		return nil, "", nil, errors.New("DOCX package exceeds configured limits")
 	}
 	p := make(parts, len(z.File))
 	remaining := uint64(expandedLimit)
@@ -52,43 +86,27 @@ func Extract(src io.ReaderAt, size int64, name string, expandedLimit int64) (*do
 			continue
 		}
 		if !f.Mode().IsRegular() || !validPart(f.Name) || p[f.Name] != nil {
-			return nil, fmt.Errorf("invalid or duplicate DOCX part %q", f.Name)
+			return nil, "", nil, fmt.Errorf("invalid or duplicate DOCX part %q", f.Name)
 		}
 		if f.UncompressedSize64 > remaining {
-			return nil, errors.New("DOCX package exceeds expanded byte limit")
+			return nil, "", nil, errors.New("DOCX package exceeds expanded byte limit")
 		}
 		remaining -= f.UncompressedSize64
 		p[f.Name] = f
 	}
 	main, err := p.mainPart()
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	rels := path.Join(path.Dir(main), "_rels", path.Base(main)+".rels")
 	links := map[string]relationship{}
 	if p[rels] != nil {
 		links, err = p.relationships(rels)
 		if err != nil {
-			return nil, err
+			return nil, "", nil, err
 		}
 	}
-	data, err := p.read(main, _xmlLimit)
-	if err != nil {
-		return nil, err
-	}
-	b := bodyReader{parts: p, main: main, links: links, limit: min(expandedLimit, 32<<20), mediaLimit: min(expandedLimit, 128<<20)}
-	pages, sections, notes, err := b.read(data)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", main, err)
-	}
-	if err := augmentPages(p, main, links, pages, sections, notes, b.mediaLimit, b.limit); err != nil {
-		return nil, err
-	}
-	for i := range pages {
-		pages[i].Number = i + 1
-		pages[i].BlankNative = len(pages[i].Blocks) == 0 && len(pages[i].Images) == 0 && !pages[i].Partial
-	}
-	return &document.Document{Source: name, FormatVersion: "docx-flow/2", Pages: pages}, nil
+	return p, main, links, nil
 }
 
 func validPart(name string) bool {
@@ -139,8 +157,12 @@ func attr(e xml.StartElement, space, name string) string {
 	return ""
 }
 func tokens(data []byte) iter.Seq2[xml.Token, error] {
+	return readTokens(bytes.NewReader(data))
+}
+
+func readTokens(src io.Reader) iter.Seq2[xml.Token, error] {
 	return func(yield func(xml.Token, error) bool) {
-		d := xml.NewDecoder(bytes.NewReader(data))
+		d := xml.NewDecoder(src)
 		depth, count := 0, 0
 		for {
 			tok, err := d.Token()

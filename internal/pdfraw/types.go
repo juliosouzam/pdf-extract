@@ -15,10 +15,20 @@ type Ref struct{ Num, Gen int }
 type Array []Value
 type Dict map[string]Value
 
-// Stream stores encoded bytes. Use Document.Decode to apply its filters.
+// Stream describes an encoded PDF stream. File-backed payloads are loaded by
+// a decoder and are never attached to the descriptor.
 type Stream struct {
-	Dict Dict
-	Data []byte
+	Dict                Dict
+	Data                []byte
+	load                func() ([]byte, error)
+	offset, encodedSize int
+}
+
+func (s *Stream) bytes() ([]byte, error) {
+	if s.load != nil {
+		return s.load()
+	}
+	return s.Data, nil
 }
 
 type Options struct {
